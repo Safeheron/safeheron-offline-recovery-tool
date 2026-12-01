@@ -37,6 +37,13 @@ amount     # value is transfer amount
 --yes, -y         # automatic yes to prompts. (Optional)
 ```
 
+### Sui: Coin objects and address balance
+The `sui` command transfers from the sender's whole balance, i.e. Coin objects **and** the address balance (Sui SIP-58). The balance split is printed before sending, for example `Balance: 1.2 USDT (coin objects 0.7 + address balance 0.5)`.
+- SUI: gas is paid by the node from Coin objects and/or the address balance. To send everything, leave some SUI for gas; if the amount is too close to the total, the error message shows the balance split and, when the node reports its required gas budget, the maximum amount you can send.
+- Tokens: the address balance is used first and topped up with Coin objects when it is not enough. The receiver always receives a Coin object.
+- Token decimals decide how many base units an amount becomes, so the CLI prints `Sending <amount> <symbol> = <base units> base units (decimals = N, coinType = …)` before signing. The decimals come from the node you connect to (`-r`), so only use a node you trust.
+- If a transfer times out and the result is unknown, look the transaction up in the explorer before retrying.
+
 ### RPC Node Notice
 > The default RPC endpoints built into the CLI are public nodes that may be subject to rate limiting or require no authentication. For production use, it is recommended to register your own API key with the corresponding blockchain RPC provider and pass your custom RPC URL via the `-r` flag:
 > ```bash
