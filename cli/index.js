@@ -3,6 +3,8 @@ const { Command } = require('commander')
 const inquirer = require('inquirer')
 const ora = require('ora')
 
+const { isMaxAmount, MAX_ONLY_SUI } = require('./utils')
+
 const maskPrivateKey = key => {
   if (!key || key.length <= 8) return '****'
   return `${key.slice(0, 4)}****${key.slice(-4)}`
@@ -47,10 +49,13 @@ const validate = (name, value) => {
       }
       return `${name} is required, cannot be empty`
     case 'amount':
+      if (isMaxAmount(value)) {
+        return true
+      }
       if (value.trim() !== '' && !isNaN(Number(value))) {
         return true
       }
-      return `${name} must be a number`
+      return `${name} must be a number, or max (Sui only)`
     default:
       return true
   }
@@ -82,6 +87,12 @@ const prompt = async config => {
 
   const chain = chainConfig[blockchain]
 
+  // `max` (send everything) is implemented for Sui only; do not let it reach
+  // another chain, where it would be treated as a broken number.
+  if (isMaxAmount(amount) && blockchain !== 'sui') {
+    throw new Error(MAX_ONLY_SUI)
+  }
+
   // Phase 2: Ask only chain-relevant questions
   const questions = []
 
@@ -106,13 +117,6 @@ const prompt = async config => {
       name: 'amount',
       message: 'enter the transfer amount',
       type: 'input',
-      validate: input => {
-        const amt = Number(input)
-        if (isNaN(amt)) {
-          return 'amount must be a number'
-        }
-        return true
-      },
     })
   }
 
@@ -162,6 +166,9 @@ const prompt = async config => {
   })
 
   const answers = await inquirer.prompt(questions)
+  if (isMaxAmount(answers.amount) && blockchain !== 'sui') {
+    throw new Error(MAX_ONLY_SUI)
+  }
 
   const result = {
     ...config,
@@ -175,7 +182,11 @@ const prompt = async config => {
   ${chain.needsSender ? `sender:     ${result.sender}\n  ` : ''}receiver:   ${
       result.receiver
     }
-  amount:     ${result.amount}
+  amount:     ${
+      isMaxAmount(result.amount)
+        ? 'max (everything that can be sent; the exact amount is shown before signing)'
+        : result.amount
+    }
   network:    ${result.network}
   token:      ${result.ftoken || getNativeToken(result.blockchain)}
   privateKey: ${maskPrivateKey(result.privateKey)}
@@ -191,7 +202,7 @@ const prompt = async config => {
       },
     ])
     if (!res.ok) {
-      process.exit()
+      process.exit(1)
     }
   }
 
@@ -199,15 +210,35 @@ const prompt = async config => {
 }
 
 const action = async (blockchain, sender, receiver, amount, options) => {
-  const config = await prompt({
-    blockchain,
-    sender,
-    receiver,
-    amount,
-    ...options,
-  })
+  let config
+  try {
+    config = await prompt({
+      blockchain,
+      sender,
+      receiver,
+      amount,
+      ...options,
+    })
+  } catch (err) {
+    console.error(err.message)
+    process.exitCode = 1
+    return
+  }
   const ins = ora('transfer in progress\n')
   ins.start()
+  if ((isMaxAmount(config.amount) || config.ftoken) && !config.yes) {
+    // The real amount of a `max` transfer is only known once the balance and
+    // the gas have been looked up, and the decimals of a token come from the
+    // node: ask again, with the numbers, before signing.
+    config.confirm = async message => {
+      ins.stop()
+      const { ok } = await inquirer.prompt([
+        { name: 'ok', message: `${message}\nSign and send?`, type: 'confirm' },
+      ])
+      ins.start()
+      return ok
+    }
+  }
   const blockchainIns = getBlockChainIns(config.blockchain)
   try {
     if (!config.ftoken) {
@@ -219,6 +250,7 @@ const action = async (blockchain, sender, receiver, amount, options) => {
   } catch (err) {
     const msg = blockchainIns.handleException(err)
     ins.fail(msg || 'transfer failed. Please check your parameters')
+    process.exitCode = 1
   }
 }
 
@@ -249,9 +281,18 @@ const main = async () => {
       'fungible token contract address. (Default is native token)'
     )
     .option('-m, --memo <memo>', 'TON MEMO. (Optional)')
+    .option(
+      '--decimals <decimals>',
+      'Sui token decimals; with -y a token is only sent when this (or the built in list) matches the node. (Optional)'
+    )
     .action(action)
 
   await program.parseAsync()
 }
 
-main()
+if (require.main === module) {
+  main()
+}
+
+// exported for unit tests
+module.exports = { validate, prompt, action }

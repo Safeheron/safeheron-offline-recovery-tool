@@ -1,6 +1,12 @@
 /* eslint-disable no-console */
 const BigNumber = require('bignumber.js')
 
+/** `max` (any case, surrounding spaces ignored) asks for "send everything that can be sent". */
+const isMaxAmount = amount =>
+  typeof amount === 'string' && amount.trim().toLowerCase() === 'max'
+
+const MAX_ONLY_SUI = 'max is only supported for Sui'
+
 const parseAmount = (amount, coinDecimals) => new BigNumber(amount).shiftedBy(coinDecimals).integerValue()
 
 const logReceipt = (blockchain, explorer) => {
@@ -37,6 +43,8 @@ const startTaskPolling = (task, interval, duration) => new Promise(resolve => {
   })
 
 module.exports = {
+  isMaxAmount,
+  MAX_ONLY_SUI,
   parseAmount,
   logReceipt,
   startTaskPolling,

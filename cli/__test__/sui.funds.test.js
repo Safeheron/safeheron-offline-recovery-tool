@@ -7,12 +7,16 @@
 import { afterEach, beforeEach, describe, expect, jest, test } from '@jest/globals'
 
 import {
+  verifyTokenTransfer,
+  checkNodeDecimals,
+  KNOWN_TOKEN_DECIMALS,
   toBaseUnits,
   sanitize,
   handleException,
   planTokenFunding,
   buildTokenTransfer,
   planSuiFunding,
+  maxSuiAmount,
   buildSuiTransfer,
   verifySuiTransfer,
   selectCoins,
@@ -23,6 +27,8 @@ import {
   transfer,
   ftTransfer,
 } from '../sui'
+import { isMaxAmount, MAX_ONLY_SUI } from '../utils'
+import { validate, prompt as cliPrompt } from '../index'
 
 const RECEIVER =
   '0x7921a7993ed2b9ed37359cb11e74af7e9422ffb2b2b580dc07e840c5578f3924'
@@ -30,9 +36,12 @@ const TOKEN = '0x2::sui::SUI'
 const USDT =
   '0xaeb43b38a849ca57db490eea40d0d62ec76e57e9d0abbef83a688a257048969d::usdt::USDT'
 
+const USDT_NORM = `0x${USDT.slice(2).split('::')[0].padStart(64, '0')}::usdt::USDT`
+const USDT_COIN = `0x0000000000000000000000000000000000000000000000000000000000000002::coin::Coin<${USDT_NORM}>`
 const SUI_COIN = '0x0000000000000000000000000000000000000000000000000000000000000002::coin::Coin<0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI>'
 const USDC_COIN = '0x0000000000000000000000000000000000000000000000000000000000000002::coin::Coin<0xa1ec7fc00a6f40db9693ad1415d0c193ad3906494428cf252621037bd7117e29::usdc::USDC>'
 // `type` is what listCoins reports; the token tests ignore it.
+const tcoin = (n, balance) => coin(n, balance, USDT_COIN)
 const coin = (n, balance, type = SUI_COIN) => ({
   objectId: `0x${String(n).padStart(64, '0')}`,
   version: String(100 + n),
@@ -145,7 +154,7 @@ describe('buildTokenTransfer', () => {
     const coins = [coin(1, 50), coin(2, 30)]
     const plan = planTokenFunding({ amount: 60n, addressBalance: 0n, coins })
     const data = await build({ plan, amount: 60n })
-    expect(kinds(data)).toEqual(['MergeCoins', 'SplitCoins', 'TransferObjects'])
+    expect(kinds(data)).toEqual(['MoveCall', 'MergeCoins', 'SplitCoins', 'TransferObjects'])
     expect(withdrawals(data)).toHaveLength(0)
   })
 
@@ -156,7 +165,7 @@ describe('buildTokenTransfer', () => {
       coins: [coin(1, 50)],
     })
     const data = await build({ plan, amount: 10n })
-    expect(kinds(data)).toEqual(['SplitCoins', 'TransferObjects'])
+    expect(kinds(data)).toEqual(['MoveCall', 'SplitCoins', 'TransferObjects'])
   })
 
   test('T1 only redeems the address balance and transfers the Coin', async () => {
@@ -268,6 +277,7 @@ describe('normalizeFunds', () => {
 // ---------------------------------------------------------------------------
 // Orchestration: transfer / ftTransfer against a fake node client.
 // ---------------------------------------------------------------------------
+const DIGEST_OK = '4HgUqBDR2bdAUm2C7JpsiCH4SW4pJewudjt4QSLreZXL'
 const KEY = '11'.repeat(32) // throwaway key, only used to derive an address
 const LONG_SUI =
   '0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI'
@@ -302,6 +312,7 @@ const fakeNode = ({ ab, budget = 2988000n, price = '1000', spareCoins = 0, gasCo
       .reduce((sum, i) => sum + BigInt(i.FundsWithdrawal.reservation.MaxAmountU64), 0n)
     const g = typeof budget === 'function' ? budget(txData) : budget
     txData.gasData.price = price
+    txData.gasData.owner = txData.sender
     const objectRefs = (count, from) => Array.from({ length: count }, (_, n) => ({
       objectId: `0x${String(from + n).padStart(64, '0')}`,
       version: '1',
@@ -340,7 +351,7 @@ const fakeClient = ({
   const executed = []
   return {
     executed,
-    core: { resolveTransactionPlugin: fakeNode(node ?? { ab: 0n }) },
+    core: { resolveTransactionPlugin: fakeNode(node ?? { ab: 1000000000000n }) },
     getBalance: jest.fn(async () => ({ balance })),
     listCoins: jest.fn(async () => ({
       objects: coins,
@@ -353,7 +364,7 @@ const fakeClient = ({
     signAndExecuteTransaction: jest.fn(async ({ transaction }) => {
       executed.push(transaction)
       if (execute) return execute()
-      return { $kind: 'Transaction', Transaction: { digest: 'DIGEST' } }
+      return { $kind: 'Transaction', Transaction: { digest: DIGEST_OK } }
     }),
   }
 }
@@ -379,7 +390,7 @@ describe('ftTransfer orchestration', () => {
   test('T1: pure address balance, amount and receiver are encoded', async () => {
     const client = fakeClient({ balance: bal(1000000, 0, 1000000) })
     await run(client, '0.4')
-    const data = client.executed[0].getData()
+    const data = await txDataOf(client.executed[0])
     expect(data.commands.map(c => c.$kind)).toEqual(['MoveCall', 'TransferObjects'])
     expect(data.inputs.find(i => i.FundsWithdrawal).FundsWithdrawal.reservation.MaxAmountU64).toBe('400000')
     expect(addressOf(data, data.commands[1].TransferObjects.address)).toBe(RECEIVER)
@@ -387,10 +398,10 @@ describe('ftTransfer orchestration', () => {
   })
 
   test('T2: merges the redeemed balance into the largest Coin and splits the amount', async () => {
-    const coins = [coin(1, 400000), coin(2, 300000)]
+    const coins = [tcoin(1, 400000), tcoin(2, 300000)]
     const client = fakeClient({ balance: bal(1200000, 700000, 500000), coins })
     await run(client, '1')
-    const data = client.executed[0].getData()
+    const data = await txDataOf(client.executed[0])
     const cmds = data.commands
     expect(cmds.map(c => c.$kind)).toEqual(['MoveCall', 'MergeCoins', 'SplitCoins', 'TransferObjects'])
     const merge = cmds[1].MergeCoins
@@ -405,10 +416,10 @@ describe('ftTransfer orchestration', () => {
   })
 
   test('T2: a zero remainder destroys the empty Coin', async () => {
-    const coins = [coin(1, 500000)]
+    const coins = [tcoin(1, 500000)]
     const client = fakeClient({ balance: bal(1000000, 500000, 500000), coins })
     await run(client, '1')
-    const cmds = client.executed[0].getData().commands
+    const cmds = (await txDataOf(client.executed[0])).commands
     const last = cmds[cmds.length - 1]
     expect(last.MoveCall.function).toBe('destroy_zero')
     expect(last.MoveCall.typeArguments).toEqual([USDT])
@@ -417,23 +428,22 @@ describe('ftTransfer orchestration', () => {
   test('T3: Coin only keeps the original merge/split path', async () => {
     const client = fakeClient({
       balance: bal(80, 80, 0),
-      coins: [coin(1, 50), coin(2, 30)],
-      decimals: 0,
+      coins: [tcoin(1, 50), tcoin(2, 30)],
     })
-    await run(client, '60')
-    const data = client.executed[0].getData()
-    expect(data.commands.map(c => c.$kind)).toEqual(['MergeCoins', 'SplitCoins', 'TransferObjects'])
-    expect(u64Of(data, data.commands[1].SplitCoins.amounts[0])).toBe(60n)
+    await run(client, '0.00006')
+    const data = await txDataOf(client.executed[0])
+    expect(data.commands.map(c => c.$kind)).toEqual(['MoveCall', 'MergeCoins', 'SplitCoins', 'TransferObjects'])
+    expect(u64Of(data, data.commands[2].SplitCoins.amounts[0])).toBe(60n)
   })
 
   test('node without the split falls back to the Coin objects (T3) and says so', async () => {
     const client = fakeClient({
       balance: bal(700000, 0, 0), // SDK default when the fields are absent
-      coins: [coin(1, 400000), coin(2, 300000)],
+      coins: [tcoin(1, 400000), tcoin(2, 300000)],
     })
     await run(client, '0.6')
-    const data = client.executed[0].getData()
-    expect(data.commands.map(c => c.$kind)).toEqual(['MergeCoins', 'SplitCoins', 'TransferObjects'])
+    const data = await txDataOf(client.executed[0])
+    expect(data.commands.map(c => c.$kind)).toEqual(['MoveCall', 'MergeCoins', 'SplitCoins', 'TransferObjects'])
     expect(data.inputs.some(i => i.FundsWithdrawal)).toBe(false)
     expect(printed()).toContain('did not report')
   })
@@ -441,7 +451,7 @@ describe('ftTransfer orchestration', () => {
   test('refuses when the node data is inconsistent although the split is reported', async () => {
     const client = fakeClient({
       balance: bal(500000, 500000, 0),
-      coins: [coin(1, 100000)],
+      coins: [tcoin(1, 100000)],
     })
     await expect(run(client, '0.1')).rejects.toThrow('do not add up')
     expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
@@ -537,8 +547,10 @@ describe('buildSuiTransfer / verifySuiTransfer', () => {
   const build = async (plan, amount) => {
     const { Transaction } = await loadSdk()
     const tx = new Transaction()
+    tx.setSender(`0x${'cd'.repeat(32)}`)
     buildSuiTransfer(tx, { plan, amount, receiver: RECEIVER })
     const data = tx.getData()
+    data.gasData.owner = data.sender
     data.gasData.payment = []
     data.gasData.budget = '2988000'
     data.gasData.price = '1000'
@@ -627,7 +639,7 @@ describe('verifySuiTransfer rejects anything but the planned transaction', () =>
     tx.setSender(OWNER)
     buildSuiTransfer(tx, { plan: plans[key], amount: amounts[key], receiver: RECEIVER })
     const data = JSON.parse(JSON.stringify(tx.getData()))
-    data.gasData = { payment: [], budget: '50', price: '1000', owner: null }
+    data.gasData = { payment: [], budget: '50', price: '1000', owner: OWNER }
     return data
   }
   const opts = key => ({ plan: plans[key], amount: amounts[key], receiver: RECEIVER, owner: OWNER, maxBudget: 50n, maxPrice: 2000n })
@@ -663,7 +675,7 @@ describe('verifySuiTransfer rejects anything but the planned transaction', () =>
     }, 'receiver'],
     ['n1', 'another receiver', d => { d.inputs[d.commands[1].TransferObjects.address.Input] = pureAddr(OTHER) }, 'receiver'],
     ['n2', 'payment objects', d => { d.gasData.payment = [{ objectId: coins[1].objectId, version: '1', digest: 'x' }] }, 'Coin objects to pay gas'],
-    ['n1', 'payment undefined', d => { d.gasData.payment = undefined }, 'Coin objects to pay gas'],
+    ['n1', 'payment undefined', d => { d.gasData.payment = undefined }, 'gas payment is missing'],
     ['n2', 'a GasCoin reference', d => { d.commands.find(c => c.MergeCoins).MergeCoins.sources.push({ $kind: 'GasCoin', GasCoin: true }) }, 'gas coin'],
     ['n1', 'budget above the planned budget', d => { d.gasData.budget = '51' }, 'gas budget'],
     ['n1', 'budget above the hard cap', d => { d.gasData.budget = '100000001' }, 'gas budget'],
@@ -679,7 +691,11 @@ describe('verifySuiTransfer rejects anything but the planned transaction', () =>
     ['n1', 'a withdrawal of another coin type', d => { d.inputs.find(i => i.FundsWithdrawal).FundsWithdrawal.typeArg.Balance = USDT }, 'not SUI'],
     ['n1', 'a withdrawal from someone else', d => { d.inputs.find(i => i.FundsWithdrawal).FundsWithdrawal.withdrawFrom = { $kind: 'Sponsor', Sponsor: true } }, 'not SUI from the sender'],
     ['n1', 'redeem of another coin type', d => { d.commands[0].MoveCall.typeArguments = [USDT] }, 'N1 commands'],
-    ['n2', 'an unplanned Coin input', d => { d.inputs.push({ $kind: 'Object', Object: { $kind: 'ImmOrOwnedObject', ImmOrOwnedObject: { objectId: coin(9, 1).objectId, version: '1', digest: 'x' } } }) }, 'object inputs'],
+    ['n2', 'an unplanned Coin input (also unused)', d => { d.inputs.push({ $kind: 'Object', Object: { $kind: 'ImmOrOwnedObject', ImmOrOwnedObject: { objectId: coin(9, 1).objectId, version: '1', digest: 'x' } } }) }, 'not used by any command'],
+    ['n2', 'an unplanned Coin input that is merged in', d => {
+      d.inputs.push({ $kind: 'Object', Object: { $kind: 'ImmOrOwnedObject', ImmOrOwnedObject: { objectId: coin(9, 1).objectId, version: '1', digest: 'x' } } })
+      d.commands.find(c => c.MergeCoins).MergeCoins.sources.push({ $kind: 'Input', Input: d.inputs.length - 1, type: 'object' })
+    }, 'object inputs'],
     ['n2', 'a missing merge source', d => { d.commands.find(c => c.MergeCoins).MergeCoins.sources.pop() }, 'merge sources'],
     ['n2', 'a different merge destination', d => { d.commands.find(c => c.MergeCoins).MergeCoins.destination = { $kind: 'NestedResult', NestedResult: [0, 0] } }, 'merge destination'],
     ['n2zero', 'a missing destroy_zero', d => { d.commands.pop() }, 'destroy_zero'],
@@ -888,7 +904,7 @@ describe('transfer orchestration (SUI)', () => {
     const [part] = tx.splitCoins(primary, [tx.pure.u64(1000000000n)])
     tx.transferObjects([part], RECEIVER)
     const data = JSON.parse(JSON.stringify(tx.getData()))
-    data.gasData = { payment: [], budget: '3000000', price: '1000', owner: null }
+    data.gasData = { payment: [], budget: '3000000', price: '1000', owner }
     const plan = { kind: 'N2', withdraw: 0n, coins: [usdc], remainder: 4000000000n }
     expect(() => verifySuiTransfer(data, { plan, amount: 1000000000n, receiver: RECEIVER, owner, maxBudget: 3000000n, maxPrice: 2000n }))
       .toThrow('address balance redeem is required')
@@ -903,7 +919,7 @@ describe('transfer orchestration (SUI)', () => {
     tx.setSender(owner)
     buildSuiTransfer(tx, { plan, amount: 1000000000n, receiver: RECEIVER })
     const data = JSON.parse(JSON.stringify(tx.getData()))
-    data.gasData = { payment: [], budget: '3000000', price: '1000', owner: null }
+    data.gasData = { payment: [], budget: '3000000', price: '1000', owner }
     expect(() => verifySuiTransfer(data, { plan, amount: 1000000000n, receiver: RECEIVER, owner, maxBudget: 3000000n, maxPrice: 2000n }))
       .toThrow('not a Coin<SUI>')
   })
@@ -915,13 +931,13 @@ describe('transfer orchestration (SUI)', () => {
   })
 
   test('O-102: gas coin path refuses an inflated gas budget before signing', async () => {
-    const client = fakeClient({ balance: bal(3000000000, 3000000000, 0), coins: [coin(1, 3000000000)], node: { ab: 0n, gasCoinBudget: 100600001n } })
-    await expect(run(client, '1')).rejects.toThrow(/implausible gas budget \(100600001 MIST, at most 100600000/)
+    const client = fakeClient({ balance: bal(3000000000, 3000000000, 0), coins: [coin(1, 3000000000)], node: { ab: 0n, gasCoinBudget: 100000001n } })
+    await expect(run(client, '1')).rejects.toThrow(/implausible gas budget \(100000001 MIST, at most 100000000/)
     expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
   })
 
-  test('O-102: gas coin path accepts the cap plus the loading allowance per gas object', async () => {
-    const client = fakeClient({ balance: bal(3000000000, 3000000000, 0), coins: [coin(1, 3000000000)], node: { ab: 0n, gasCoins: 256, gasCoinBudget: 100000000n + 256n * 600000n } })
+  test('O-102: gas coin path accepts the cap plus 1000 gas units (price 1000) per extra gas Coin', async () => {
+    const client = fakeClient({ balance: bal(3000000000, 3000000000, 0), coins: [coin(1, 3000000000)], node: { ab: 0n, gasCoins: 256, gasCoinBudget: 100000000n + 255n * 1000000n } })
     await run(client, '1')
     const data = await sent(client)
     expect(data.gasData.payment).toHaveLength(256)
@@ -1063,7 +1079,7 @@ describe('node supplied strings are sanitized in output', () => {
 
   test('a hostile symbol never reaches the terminal raw', async () => {
     const evil = 'USDT\x1b[2K\rA transactions has been successfully sent!\n'
-    const client = fakeClient({ balance: bal(1000000, 1000000, 0), coins: [coin(1, 1000000)], symbol: evil })
+    const client = fakeClient({ balance: bal(1000000, 1000000, 0), coins: [tcoin(1, 1000000)], symbol: evil })
     await run(client)
     // eslint-disable-next-line no-control-regex
     expect(out()).not.toMatch(/[\u0000-\u0009\u000b-\u001f]/)
@@ -1072,14 +1088,14 @@ describe('node supplied strings are sanitized in output', () => {
 
   test('also in error messages', async () => {
     const evil = 'X\x1b[31m'
-    const client = fakeClient({ balance: bal(10, 10, 0), coins: [coin(1, 10)], symbol: evil })
+    const client = fakeClient({ balance: bal(10, 10, 0), coins: [tcoin(1, 10)], symbol: evil })
     await expect(run(client, '5')).rejects.toThrow(/Insufficient X:/)
   })
 
   test('on-chain failure reasons are sanitized', async () => {
     const client = fakeClient({
       balance: bal(1000000, 1000000, 0),
-      coins: [coin(1, 1000000)],
+      coins: [tcoin(1, 1000000)],
       execute: () => ({
         $kind: 'FailedTransaction',
         FailedTransaction: { digest: 'D', status: { error: { message: 'oops\x1b[2Kfake' } } },
@@ -1104,7 +1120,7 @@ describe('token decimals', () => {
       ftoken: USDT,
       client: fakeClient({
         balance: bal(5000000000, 5000000000, 0),
-        coins: [coin(1, 5000000000)],
+        coins: [tcoin(1, 5000000000)],
         decimals,
       }),
     })
@@ -1119,5 +1135,988 @@ describe('token decimals', () => {
     await run(6)
     const text = log.mock.calls.map(c => c.join(' ')).join('\n')
     expect(text).toContain(`Sending 1 USDT = 1000000 base units (decimals = 6, coinType = ${USDT})`)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// `max`: send everything that can be sent
+// ---------------------------------------------------------------------------
+describe('isMaxAmount / interactive validation', () => {
+  test.each(['max', 'MAX', 'Max', '  max  '])('%j is max', v => {
+    expect(isMaxAmount(v)).toBe(true)
+  })
+  test.each(['maxx', '1', '', undefined, null, 5, 'ma x'])('%j is not max', v => {
+    expect(isMaxAmount(v)).toBe(false)
+  })
+  test('the amount prompt lets max through and still rejects junk', () => {
+    expect(validate('amount', 'max')).toBe(true)
+    expect(validate('amount', 'MAX')).toBe(true)
+    expect(validate('amount', '1.5')).toBe(true)
+    expect(validate('amount', 'abc')).toEqual(expect.stringContaining('must be a number'))
+    expect(validate('amount', '')).toEqual(expect.stringContaining('must be a number'))
+  })
+  test.each(['solana', 'near', 'aptos', 'ton'])('%s rejects max with a clear error', async chain => {
+    await expect(
+      cliPrompt({ blockchain: chain, amount: 'max', receiver: 'r', sender: 's', privateKey: 'k', network: 'testnet', yes: true })
+    ).rejects.toThrow(MAX_ONLY_SUI)
+    expect(MAX_ONLY_SUI).toBe('max is only supported for Sui')
+  })
+  test('sui accepts max on the command line', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const res = await cliPrompt({ blockchain: 'sui', amount: 'MAX', receiver: RECEIVER, privateKey: KEY, network: 'testnet', yes: true, ftoken: 'x' })
+    expect(res.amount).toBe('MAX')
+    warn.mockRestore()
+  })
+})
+
+describe('maxSuiAmount', () => {
+  test('address balance + Coin objects - gas budget', () => {
+    expect(maxSuiAmount({ addressBalance: 500n, coins: [coin(1, 400), coin(2, 300)], gasBudget: 100n })).toBe(1100n)
+  })
+  test('0 when the gas budget swallows everything', () => {
+    expect(maxSuiAmount({ addressBalance: 50n, coins: [], gasBudget: 100n })).toBe(0n)
+    expect(maxSuiAmount({ addressBalance: 50n, coins: [coin(1, 50)], gasBudget: 100n })).toBe(0n)
+  })
+  test('is exactly the amount planSuiFunding still accepts (and +1 is refused)', () => {
+    const coins = [coin(1, 400000000), coin(2, 300000000)]
+    const args = { addressBalance: 500000000n, coins, gasBudget: G }
+    const max = maxSuiAmount(args)
+    expect(planSuiFunding({ ...args, amount: max }).remainder).toBe(0n)
+    expect(() => planSuiFunding({ ...args, amount: max + 1n })).toThrow(/Send at most 1\.197012 SUI/)
+  })
+})
+
+describe('transfer max (SUI)', () => {
+  let log
+  beforeEach(() => {
+    log = jest.spyOn(console, 'log').mockImplementation(() => undefined)
+  })
+  afterEach(() => log.mockRestore())
+  const run = (client, extra = {}, amount = 'max') =>
+    transfer({ amount, receiver: RECEIVER, network: 'testnet', privateKey: KEY, client, ...extra })
+  const printed = () => log.mock.calls.map(c => c.join(' ')).join('\n')
+  const splitOf = data => u64Of(data, data.commands.find(c => c.SplitCoins).SplitCoins.amounts[0])
+
+  test('N1 (address balance only): redeems address balance - gas, no Coin, no destroy', async () => {
+    const client = fakeClient({ balance: bal(1000000000, 0, 1000000000), node: { ab: 1000000000n } })
+    await run(client, {}, 'Max')
+    const data = await txDataOf(client.executed[0])
+    expect(data.commands.map(c => c.$kind)).toEqual(['MoveCall', 'TransferObjects'])
+    expect(withdrawnOf(data)).toEqual([1000000000n - G])
+    expect(data.gasData.payment).toEqual([])
+    expect(printed()).toContain('Max: sending 0.997012 SUI = 997012000 MIST')
+  })
+
+  test('N2 (address balance + Coins): everything but gas goes out, all Coins used, emptied Coin destroyed', async () => {
+    const coins = [coin(1, 400000000), coin(2, 300000000)]
+    const client = fakeClient({ balance: bal(1200000000, 700000000, 500000000), coins, node: { ab: 500000000n } })
+    await run(client)
+    const data = await txDataOf(client.executed[0])
+    expect(data.commands.map(c => c.$kind)).toEqual(['MoveCall', 'MergeCoins', 'SplitCoins', 'TransferObjects', 'MoveCall'])
+    expect(data.commands[4].MoveCall.function).toBe('destroy_zero')
+    expect(withdrawnOf(data)).toEqual([500000000n - G])
+    expect(splitOf(data)).toBe(1200000000n - G)
+    expect(data.gasData.payment).toEqual([])
+    expect(printed()).toContain('Max: sending 1.197012 SUI = 1197012000 MIST')
+  })
+
+  test('N2 with the budget raised by the real shape: the maximum is recomputed', async () => {
+    const coins = [coin(1, 400000000), coin(2, 300000000)]
+    const budget = data => (data.commands.some(c => c.MergeCoins) ? G + 1000000n : G)
+    const client = fakeClient({ balance: bal(1200000000, 700000000, 500000000), coins, node: { ab: 500000000n, budget } })
+    await run(client)
+    const data = await txDataOf(client.executed[0])
+    expect(data.gasData.budget).toBe(String(G + 1000000n))
+    expect(withdrawnOf(data)).toEqual([500000000n - G - 1000000n])
+    expect(splitOf(data)).toBe(1200000000n - G - 1000000n)
+    expect(client.executed).toHaveLength(1)
+  })
+
+  test('N3 (address balance below gas): gas coin path sends total - budget', async () => {
+    const coins = [coin(1, 100000000)]
+    const client = fakeClient({ balance: bal(101000000, 100000000, 1000000), coins, node: { ab: 1000000n } })
+    await run(client)
+    const data = await txDataOf(client.executed[0])
+    expect(data.commands[0].SplitCoins.coin.$kind).toBe('GasCoin')
+    // Coin objects only (the address balance part of the gas coin is left alone)
+    expect(u64Of(data, data.commands[0].SplitCoins.amounts[0])).toBe(100000000n - G)
+    expect(printed()).toContain(`Max: sending 0.097012 SUI = ${100000000n - G} MIST`)
+  })
+
+  test('no address balance: old gas coin path sends total - budget', async () => {
+    const client = fakeClient({ balance: bal(3000000000, 3000000000, 0), coins: [coin(1, 3000000000)], node: { ab: 0n } })
+    await run(client)
+    const data = await txDataOf(client.executed[0])
+    expect(data.commands.map(c => c.$kind)).toEqual(['SplitCoins', 'TransferObjects'])
+    expect(u64Of(data, data.commands[0].SplitCoins.amounts[0])).toBe(3000000000n - G)
+    expect(printed()).toContain(`= ${3000000000n - G} MIST`)
+  })
+
+  test('gas coin path, Coin list not matching the balance: Coin balance - budget, address balance untouched', async () => {
+    // coinBalance 1 SUI + address balance 5 SUI, but the listed Coins add up to something else
+    const client = fakeClient({ balance: bal(6000000000, 1000000000, 5000000000), coins: [coin(1, 900000000)], node: { ab: 5000000000n } })
+    await run(client)
+    const data = await txDataOf(client.executed[0])
+    expect(data.commands[0].SplitCoins.coin.$kind).toBe('GasCoin')
+    expect(u64Of(data, data.commands[0].SplitCoins.amounts[0])).toBe(1000000000n - G)
+    expect(printed()).toContain('do not add up')
+  })
+
+  test('node without the split: max is refused, nothing is sent', async () => {
+    const client = fakeClient({ balance: bal(700000000, 0, 0), coins: [coin(1, 700000000)], node: { ab: 0n } })
+    await expect(run(client)).rejects.toThrow(/did not report[\s\S]*Enter the amount instead of max/)
+    expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
+  })
+
+  test('gas coin path: declining the confirmation signs nothing and shows the real amount', async () => {
+    const client = fakeClient({ balance: bal(3000000000, 3000000000, 0), coins: [coin(1, 3000000000)], node: { ab: 0n } })
+    const confirm = jest.fn(async () => false)
+    await expect(run(client, { confirm })).rejects.toThrow('Cancelled')
+    expect(confirm.mock.calls[0][0]).toContain(`= ${3000000000n - G} MIST`)
+    expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
+  })
+
+  test('gas coin path: accepting signs exactly the confirmed amount', async () => {
+    const client = fakeClient({ balance: bal(3000000000, 3000000000, 0), coins: [coin(1, 3000000000)], node: { ab: 0n } })
+    const confirm = jest.fn(async () => true)
+    await run(client, { confirm })
+    const data = await txDataOf(client.executed[0])
+    expect(confirm.mock.calls[0][0]).toContain(`= ${u64Of(data, data.commands[0].SplitCoins.amounts[0])} MIST`)
+  })
+
+  test('gas coin path: a budget larger than the probe is retried and the amount shrinks', async () => {
+    const budget = data => (u64Of(data, data.commands[0].SplitCoins.amounts[0]) === 1n ? G : G + 4000n)
+    const client = fakeClient({ balance: bal(3000000000, 3000000000, 0), coins: [coin(1, 3000000000)], node: { ab: 0n, budget } })
+    await run(client)
+    expect(client.executed).toHaveLength(1)
+    const data = await txDataOf(client.executed[0])
+    expect(data.gasData.budget).toBe(String(G + 4000n))
+    expect(u64Of(data, data.commands[0].SplitCoins.amounts[0])).toBe(3000000000n - G - 4000n)
+  })
+
+  test('gas coin path: amount + budget never exceeds the balance (budget <= probe)', async () => {
+    const budget = data => (u64Of(data, data.commands[0].SplitCoins.amounts[0]) === 1n ? G : G - 1000n)
+    const client = fakeClient({ balance: bal(3000000000, 3000000000, 0), coins: [coin(1, 3000000000)], node: { ab: 0n, budget } })
+    await run(client)
+    const data = await txDataOf(client.executed[0])
+    expect(u64Of(data, data.commands[0].SplitCoins.amounts[0]) + BigInt(data.gasData.budget)).toBeLessThanOrEqual(3000000000n)
+  })
+
+  test('gas coin path: a budget that keeps growing is not signed', async () => {
+    let n = 0n
+    const budget = () => { n += 1000n; return G + n }
+    const client = fakeClient({ balance: bal(3000000000, 3000000000, 0), coins: [coin(1, 3000000000)], node: { ab: 0n, budget } })
+    await expect(run(client)).rejects.toThrow('nothing was sent')
+    expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
+  })
+
+  test.each([
+    ['gas coin path, balance below the budget', bal(2000000, 2000000, 0), [coin(1, 2000000)], { ab: 0n }],
+    ['gas coin path, balance equal to the budget', bal(G, G, 0), [coin(1, G)], { ab: 0n }],
+    ['address balance N3, total below the budget', bal(2000000, 1000000, 1000000), [coin(1, 1000000)], { ab: 1000000n }],
+    ['address balance N3, only the address balance is big enough', bal(9000000, 1000000, 8000000), [coin(1, 1000000)], { ab: 8000000n, budget: 9000000n }],
+  ])('max <= 0 is refused before signing: %s', async (_name, balance, coins, node) => {
+    const client = fakeClient({ balance, coins, node })
+    await expect(run(client)).rejects.toThrow(/Nothing to send/)
+    expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
+  })
+
+  test('an empty wallet is refused', async () => {
+    const client = fakeClient({ balance: bal(0, 0, 0) })
+    await expect(run(client)).rejects.toThrow('Insufficient SUI')
+    expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
+  })
+
+  test('the confirm callback sees the real amount before signing; declining sends nothing', async () => {
+    const coins = [coin(1, 400000000)]
+    const client = fakeClient({ balance: bal(900000000, 400000000, 500000000), coins, node: { ab: 500000000n } })
+    const confirm = jest.fn(async () => {
+      expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
+      return false
+    })
+    await expect(run(client, { confirm })).rejects.toThrow('Cancelled')
+    expect(confirm).toHaveBeenCalledTimes(1)
+    expect(confirm.mock.calls[0][0]).toContain('0.897012 SUI = 897012000 MIST')
+    expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
+  })
+
+  test('the confirm callback is asked once even when the budget is retried, and not for a fixed amount', async () => {
+    const coins = [coin(1, 400000000), coin(2, 300000000)]
+    const budget = data => (data.commands.some(c => c.MergeCoins) ? G + 1000n : G)
+    const client = fakeClient({ balance: bal(1200000000, 700000000, 500000000), coins, node: { ab: 500000000n, budget, spareCoins: 2 } })
+    const confirm = jest.fn(async () => true)
+    await run(client, { confirm })
+    expect(confirm).toHaveBeenCalledTimes(1)
+    const fixed = fakeClient({ balance: bal(1000000000, 0, 1000000000), node: { ab: 1000000000n } })
+    const confirm2 = jest.fn(async () => true)
+    await run(fixed, { confirm: confirm2 }, '0.1')
+    expect(confirm2).not.toHaveBeenCalled()
+  })
+
+  test('a non-max amount is unchanged by the max code (still validated)', async () => {
+    const client = fakeClient({ balance: bal(1000000000, 0, 1000000000), node: { ab: 1000000000n } })
+    await expect(run(client, {}, 'maxx')).rejects.toThrow('Invalid amount')
+  })
+
+  test('max through -t 0x2::sui::SUI is the native max', async () => {
+    const client = fakeClient({ balance: bal(3000000000, 3000000000, 0), coins: [coin(1, 3000000000)], node: { ab: 0n } })
+    await ftTransfer({ amount: 'max', receiver: RECEIVER, network: 'testnet', privateKey: KEY, ftoken: '0x2::sui::SUI', client })
+    const data = await txDataOf(client.executed[0])
+    expect(u64Of(data, data.commands[0].SplitCoins.amounts[0])).toBe(3000000000n - G)
+  })
+})
+
+describe('ftTransfer max (token)', () => {
+  let log
+  beforeEach(() => {
+    log = jest.spyOn(console, 'log').mockImplementation(() => undefined)
+  })
+  afterEach(() => log.mockRestore())
+  const run = (client, extra = {}, amount = 'max') =>
+    ftTransfer({ amount, receiver: RECEIVER, network: 'testnet', privateKey: KEY, ftoken: USDT, client, ...extra })
+  const printed = () => log.mock.calls.map(c => c.join(' ')).join('\n')
+
+  test('T2: address balance + all Coins, gas is not taken from the token', async () => {
+    const coins = [tcoin(1, 400000, USDC_COIN), tcoin(2, 300000, USDC_COIN)]
+    const client = fakeClient({ balance: bal(1200000, 700000, 500000), coins })
+    await run(client, {}, 'MAX')
+    const data = await txDataOf(client.executed[0])
+    const cmds = data.commands
+    expect(cmds.map(c => c.$kind)).toEqual(['MoveCall', 'MergeCoins', 'SplitCoins', 'TransferObjects', 'MoveCall'])
+    expect(withdrawnOf(data)).toEqual([500000n])
+    expect(u64Of(data, cmds[2].SplitCoins.amounts[0])).toBe(1200000n)
+    expect(cmds[4].MoveCall.function).toBe('destroy_zero')
+    expect(printed()).toContain('Max: Sending 1.2 USDT = 1200000 base units')
+  })
+
+  test('T1: address balance only', async () => {
+    const client = fakeClient({ balance: bal(750000, 0, 750000) })
+    await run(client)
+    const data = await txDataOf(client.executed[0])
+    expect(data.commands.map(c => c.$kind)).toEqual(['MoveCall', 'TransferObjects'])
+    expect(withdrawnOf(data)).toEqual([750000n])
+  })
+
+  test('T3: Coin objects only', async () => {
+    const client = fakeClient({ balance: bal(80, 80, 0), coins: [tcoin(1, 50), tcoin(2, 30)] })
+    await run(client)
+    const data = await txDataOf(client.executed[0])
+    expect(u64Of(data, data.commands.find(c => c.SplitCoins).SplitCoins.amounts[0])).toBe(80n)
+  })
+
+  test('node without the split: max is refused, nothing is sent', async () => {
+    const client = fakeClient({ balance: bal(700000, 0, 0), coins: [tcoin(1, 400000), tcoin(2, 300000)] })
+    await expect(run(client)).rejects.toThrow(/did not report[\s\S]*Enter the amount instead of max/)
+    expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
+  })
+
+  test('Coin objects not adding up to the coin balance: max is refused, nothing is sent', async () => {
+    const client = fakeClient({ balance: bal(1000000, 500000, 500000), coins: [tcoin(1, 100000)] })
+    await expect(run(client)).rejects.toThrow('do not add up')
+    expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
+  })
+
+  test('zero balance is refused before signing', async () => {
+    const client = fakeClient({ balance: bal(0, 0, 0) })
+    await expect(run(client)).rejects.toThrow(/Nothing to send|did not report/)
+    expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
+  })
+
+  test('the confirm callback shows the amount; declining sends nothing', async () => {
+    const client = fakeClient({ balance: bal(750000, 0, 750000) })
+    const confirm = jest.fn(async () => false)
+    await expect(run(client, { confirm })).rejects.toThrow('Cancelled')
+    expect(confirm.mock.calls[0][0]).toContain('0.75 USDT = 750000 base units')
+    expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
+  })
+})
+
+describe('interactive path and action layer', () => {
+  const inquirer = require('inquirer')
+  const sui = require('../sui')
+  const { action } = require('../index')
+  let warn
+  let errorLog
+  beforeEach(() => {
+    warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined)
+    errorLog = jest.spyOn(console, 'error').mockImplementation(() => undefined)
+    jest.spyOn(console, 'log').mockImplementation(() => undefined)
+    process.exitCode = undefined
+  })
+  afterEach(() => {
+    jest.restoreAllMocks()
+    process.exitCode = undefined
+  })
+  const base = { receiver: RECEIVER, privateKey: KEY, network: 'testnet' }
+
+  test('typing max at the amount prompt is accepted by the question validator', async () => {
+    const spy = jest.spyOn(inquirer, 'prompt').mockImplementation(async questions => {
+      const q = questions.find(x => x.name === 'amount')
+      expect(q.validate('max')).toBe(true)
+      expect(q.validate(' MAX ')).toBe(true)
+      expect(q.validate('1.5')).toBe(true)
+      expect(q.validate('nope')).toEqual(expect.stringContaining('must be a number'))
+      return { amount: 'max' }
+    })
+    const res = await cliPrompt({ blockchain: 'sui', ...base, yes: true, ftoken: 'x' })
+    expect(res.amount).toBe('max')
+    expect(spy).toHaveBeenCalled()
+  })
+
+  test.each(['solana', 'near', 'aptos', 'ton'])('typing max at the amount prompt is refused on %s', async chain => {
+    jest.spyOn(inquirer, 'prompt').mockImplementation(async () => ({ amount: 'max' }))
+    await expect(cliPrompt({ blockchain: chain, ...base, sender: 's', yes: true, ftoken: 'x' })).rejects.toThrow(MAX_ONLY_SUI)
+  })
+
+  test('action: -y does not inject confirm', async () => {
+    const t = jest.spyOn(sui, 'transfer').mockResolvedValue(undefined)
+    await action('sui', undefined, RECEIVER, 'max', { privateKey: KEY, network: 'testnet', yes: true, ftoken: undefined })
+    expect(t).toHaveBeenCalledTimes(1)
+    expect(t.mock.calls[0][0].confirm).toBeUndefined()
+    expect(process.exitCode).toBeUndefined()
+  })
+
+  test('action: without -y a max transfer gets a confirm that asks inquirer', async () => {
+    const answers = [{}, { ok: true }, { ok: false }]
+    const prompts = jest.spyOn(inquirer, 'prompt').mockImplementation(async () => answers.shift())
+    const t = jest.spyOn(sui, 'transfer').mockImplementation(async config => {
+      expect(await config.confirm('Max: sending 1 SUI = 1000000000 MIST')).toBe(false)
+    })
+    await action('sui', undefined, RECEIVER, 'MAX', { privateKey: KEY, network: 'testnet', ftoken: undefined })
+    expect(t.mock.calls[0][0].confirm).toEqual(expect.any(Function))
+    expect(prompts.mock.calls[2][0][0].message).toContain('Max: sending 1 SUI = 1000000000 MIST')
+  })
+
+  test('action: a fixed amount never gets confirm', async () => {
+    jest.spyOn(inquirer, 'prompt').mockImplementation(async () => ({ ok: true }))
+    const t = jest.spyOn(sui, 'transfer').mockResolvedValue(undefined)
+    await action('sui', undefined, RECEIVER, '1', { privateKey: KEY, network: 'testnet', ftoken: undefined })
+    expect(t.mock.calls[0][0].confirm).toBeUndefined()
+  })
+
+  test('action: a failed or cancelled transfer sets a non-zero exit code', async () => {
+    jest.spyOn(sui, 'transfer').mockRejectedValue(new Error('Cancelled, nothing was sent.'))
+    await action('sui', undefined, RECEIVER, 'max', { privateKey: KEY, network: 'testnet', yes: true })
+    expect(process.exitCode).toBe(1)
+  })
+
+  test('action: max on another chain fails with exit code 1 and never reaches the chain', async () => {
+    const solana = require('../solana')
+    const t = jest.spyOn(solana, 'transfer').mockResolvedValue(undefined)
+    await action('solana', undefined, 'r', 'max', { privateKey: KEY, network: 'testnet', yes: true })
+    expect(t).not.toHaveBeenCalled()
+    expect(errorLog).toHaveBeenCalledWith(MAX_ONLY_SUI)
+    expect(process.exitCode).toBe(1)
+  })
+
+  test('declining the first confirmation exits non-zero', async () => {
+    jest.spyOn(inquirer, 'prompt').mockImplementation(async () => ({ ok: false }))
+    const exit = jest.spyOn(process, 'exit').mockImplementation(code => { throw new Error(`exit ${code}`) })
+    await expect(cliPrompt({ blockchain: 'sui', ...base, amount: '1', ftoken: 'x' })).rejects.toThrow('exit 1')
+    expect(exit).toHaveBeenCalledWith(1)
+    warn.mockRestore()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Security audit fixes: the token path signs only what it has verified
+// ---------------------------------------------------------------------------
+const UNLISTED = `0x${'12'.repeat(32)}::tok::TOK`
+const UNLISTED_COIN = `0x0000000000000000000000000000000000000000000000000000000000000002::coin::Coin<${UNLISTED}>`
+const ucoin = (n, balance) => coin(n, balance, UNLISTED_COIN)
+
+describe('ftTransfer verifies what it signs (M-001, X1-002, X1-005)', () => {
+  let log
+  beforeEach(() => {
+    log = jest.spyOn(console, 'log').mockImplementation(() => undefined)
+  })
+  afterEach(() => log.mockRestore())
+  const run = (client, extra = {}, amount = '0.4') =>
+    ftTransfer({ amount, receiver: RECEIVER, network: 'testnet', privateKey: KEY, ftoken: USDT, client, ...extra })
+  const refused = async (node, message, balance = bal(1000000, 0, 1000000), coins = []) => {
+    const client = fakeClient({ balance, coins, node: { ab: 1000000000000n, ...node } })
+    await expect(run(client)).rejects.toThrow(message)
+    expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
+  }
+
+  test('the bytes that are signed are the ones that were verified (Uint8Array)', async () => {
+    const client = fakeClient({ balance: bal(1000000, 0, 1000000) })
+    await run(client)
+    expect(client.executed[0]).toBeInstanceOf(Uint8Array)
+  })
+  test('gas from the address balance and gas from SUI Coin objects both pass', async () => {
+    const a = fakeClient({ balance: bal(1000000, 0, 1000000), node: { ab: 1000000000000n } })
+    await run(a)
+    expect((await txDataOf(a.executed[0])).gasData.payment).toEqual([])
+    const b = fakeClient({ balance: bal(1000000, 0, 1000000), node: { ab: 0n, spareCoins: 2 } })
+    await run(b)
+    expect((await txDataOf(b.executed[0])).gasData.payment).toHaveLength(2)
+  })
+  test('M-001: a budget above the hard cap is refused before signing', async () => {
+    await refused({ budget: 100000001n }, 'gas budget')
+  })
+  test('M-001: a budget above the cap plus the allowance for the gas Coins is refused', async () => {
+    await refused({ ab: 0n, spareCoins: 2, budget: 101000001n }, 'gas budget')
+  })
+  test('M-001: a gas price above the cap is refused before signing', async () => {
+    await refused({ price: '100001' }, 'gas price')
+  })
+  test('M-001: a zero price is refused', async () => {
+    await refused({ price: '0' }, 'gas price')
+  })
+  test('M-001: more than 256 gas objects are refused', async () => {
+    await refused({ ab: 0n, spareCoins: 257 }, /too many gas payment objects|gas budget/)
+  })
+  test('M-001: a gas payment object that is also an input is refused', async () => {
+    const c = tcoin(1, 1000000)
+    const tamper = d => { d.gasData.payment = [{ objectId: c.objectId, version: '1', digest: '11111111111111111111111111111111' }] }
+    await refused({ tamper }, 'also used as an input', bal(1000000, 1000000, 0), [c])
+  })
+  test('M-001: gas data with another sender / gas owner is refused', async () => {
+    await refused({ tamper: d => { d.sender = `0x${'ef'.repeat(32)}` } }, 'sender or gas owner')
+    await refused({ tamper: d => { d.gasData.owner = `0x${'ef'.repeat(32)}` } }, 'sender or gas owner')
+  })
+  test('X1-005: a gas owner of null is refused', async () => {
+    await refused({ tamper: d => { d.gasData.owner = null } }, 'sender or gas owner')
+  })
+  test.each([
+    ['an expiration of many epochs', { $kind: 'ValidDuring', ValidDuring: { ...VALID_DURING.ValidDuring, minEpoch: '1', maxEpoch: '900' } }],
+    ['an epoch expiration', { $kind: 'Epoch', Epoch: '5' }],
+  ])('X1-005: %s is refused', async (_n, exp) => {
+    await refused({ tamper: d => { d.expiration = exp } }, 'expiration')
+  })
+  test.each([
+    ['no expiration', null],
+    ['None', { $kind: 'None', None: true }],
+    ['a one epoch window', { $kind: 'ValidDuring', ValidDuring: { ...VALID_DURING.ValidDuring, minEpoch: '1306', maxEpoch: '1307' } }],
+  ])('X1-005: %s is accepted', async (_n, exp) => {
+    const client = fakeClient({ balance: bal(1000000, 0, 1000000), node: { ab: 1000000000000n, tamper: d => { d.expiration = exp } } })
+    await run(client)
+    expect(client.executed).toHaveLength(1)
+  })
+  test('X1-005: an input no command uses is refused', async () => {
+    await refused({ tamper: d => { d.inputs.push({ $kind: 'Pure', Pure: { bytes: Buffer.alloc(8).toString('base64') } }) } }, 'not used by any command')
+  })
+  test('X1-005: an input of another kind (shared object) is refused', async () => {
+    await refused({ tamper: d => { d.inputs.push({ $kind: 'Object', Object: { $kind: 'SharedObject', SharedObject: { objectId: '0x6', initialSharedVersion: '1', mutable: true } } }) } }, 'unexpected kind of input')
+  })
+  test('a tampered receiver is refused', async () => {
+    await refused({ tamper: d => {
+      const t = d.commands.find(c => c.TransferObjects)
+      d.inputs[t.TransferObjects.address.Input] = { $kind: 'Pure', Pure: { bytes: Buffer.from('ef'.repeat(32), 'hex').toString('base64') } }
+    } }, 'receiver')
+  })
+  test('an extra command is refused', async () => {
+    await refused({ tamper: d => { d.commands.push(JSON.parse(JSON.stringify(d.commands[d.commands.length - 1]))) } }, /unexpected|extra/)
+  })
+  test('a tampered split amount (T3) is refused', async () => {
+    const c = tcoin(1, 1000000)
+    await refused({ tamper: d => {
+      const sp = d.commands.find(x => x.SplitCoins)
+      d.inputs[sp.SplitCoins.amounts[0].Input] = { $kind: 'Pure', Pure: { bytes: (() => { const b = Buffer.alloc(8); b.writeBigUInt64LE(900000n); return b.toString('base64') })() } }
+    } }, 'split amount', bal(1000000, 1000000, 0), [c])
+  })
+
+  test('X1-002: a Coin of another token in listCoins is refused before anything is built', async () => {
+    const usdc = coin(7, 1000000, USDC_COIN)
+    const client = fakeClient({ balance: bal(1000000, 1000000, 0), coins: [usdc] })
+    await expect(run(client)).rejects.toThrow(/not a Coin<.*usdt::USDT>/)
+    expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
+  })
+  test('X1-002: one foreign Coin among right ones is refused', async () => {
+    const client = fakeClient({ balance: bal(1500000, 1500000, 0), coins: [tcoin(1, 1000000), coin(7, 500000, USDC_COIN)] })
+    await expect(run(client)).rejects.toThrow('not a Coin<')
+    expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
+  })
+  test('X1-002: a Coin<SUI> or a garbage type is refused', async () => {
+    for (const type of [SUI_COIN, 'not a type', '']) {
+      const client = fakeClient({ balance: bal(1000000, 1000000, 0), coins: [coin(7, 1000000, type)] })
+      // eslint-disable-next-line no-await-in-loop
+      await expect(run(client)).rejects.toThrow('not a Coin<')
+    }
+  })
+  test('X1-002: the short 0x2 spelling of the right type is accepted', async () => {
+    const short = `0x2::coin::Coin<${USDT}>`
+    const client = fakeClient({ balance: bal(1000000, 1000000, 0), coins: [coin(1, 1000000, short)] })
+    await run(client)
+    expect(client.executed).toHaveLength(1)
+  })
+
+  describe('verifyTokenTransfer', () => {
+    const OWNER = `0x${'cd'.repeat(32)}`
+    const OTHER = `0x${'ef'.repeat(32)}`
+    const sdkPromise = loadSdk()
+    const tcoins = [tcoin(1, 400), tcoin(2, 300)]
+    const plans = {
+      t1: planTokenFunding({ amount: 100n, addressBalance: 150n, coins: [] }),
+      t2: planTokenFunding({ amount: 500n, addressBalance: 120n, coins: tcoins }),
+      t3: planTokenFunding({ amount: 500n, addressBalance: 0n, coins: tcoins }),
+      t3zero: planTokenFunding({ amount: 700n, addressBalance: 0n, coins: tcoins }),
+    }
+    const amounts = { t1: 100n, t2: 500n, t3: 500n, t3zero: 700n }
+    const built = async key => {
+      const { Transaction } = await sdkPromise
+      const tx = new Transaction()
+      tx.setSender(OWNER)
+      buildTokenTransfer(tx, { plan: plans[key], amount: amounts[key], receiver: RECEIVER, ftoken: USDT })
+      const data = JSON.parse(JSON.stringify(tx.getData()))
+      data.gasData = { payment: [{ objectId: `0x${'aa'.repeat(32)}`, version: '1', digest: 'x' }], budget: '3000000', price: '1000', owner: OWNER }
+      return data
+    }
+    const opts = async key => ({
+      plan: plans[key],
+amount: amounts[key],
+receiver: RECEIVER,
+owner: OWNER,
+ftoken: USDT,
+      normalizeStructTag: (await sdkPromise).normalizeStructTag,
+    })
+    test.each(['t1', 't2', 't3', 't3zero'])('%s as built passes', async key => {
+      const data = await built(key)
+      const o = await opts(key)
+      expect(() => verifyTokenTransfer(data, o)).not.toThrow()
+    })
+    const cases = [
+      ['t1', 'withdrawal + 1', d => { d.inputs.find(i => i.FundsWithdrawal).FundsWithdrawal.reservation.MaxAmountU64 = '101' }, 'withdrawal'],
+      ['t2', 'withdrawal - 1', d => { d.inputs.find(i => i.FundsWithdrawal).FundsWithdrawal.reservation.MaxAmountU64 = '119' }, 'withdrawal'],
+      ['t1', 'a withdrawal of SUI instead of the token', d => { d.inputs.find(i => i.FundsWithdrawal).FundsWithdrawal.typeArg.Balance = TOKEN }, 'not the token'],
+      ['t1', 'a redeem of another type', d => { d.commands[0].MoveCall.typeArguments = [`0x${'12'.repeat(32)}::tok::TOK`] }, 'T1 commands'],
+      ['t3', 'a Coin input that is not planned', d => {
+        d.inputs.push({ $kind: 'Object', Object: { $kind: 'ImmOrOwnedObject', ImmOrOwnedObject: { objectId: coin(9, 1).objectId, version: '1', digest: 'x' } } })
+        d.commands.find(c => c.MergeCoins).MergeCoins.sources.push({ $kind: 'Input', Input: d.inputs.length - 1, type: 'object' })
+      }, 'object inputs'],
+      ['t3', 'a missing merge source', d => { d.commands.find(c => c.MergeCoins).MergeCoins.sources.pop() }, /merge sources|not used/],
+      ['t3', 'another receiver', d => { d.inputs[d.commands.find(c => c.TransferObjects).TransferObjects.address.Input] = { $kind: 'Pure', Pure: { bytes: Buffer.from(OTHER.slice(2), 'hex').toString('base64') } } }, 'receiver'],
+      ['t3', 'a missing split', d => { d.commands.splice(d.commands.findIndex(c => c.SplitCoins), 1) }, /split|transfer/],
+      ['t3', 'an extra command', d => { d.commands.push(JSON.parse(JSON.stringify(d.commands[d.commands.length - 1]))) }, /unexpected|extra/],
+      ['t3zero', 'a missing destroy_zero', d => { d.commands.pop() }, 'destroy_zero'],
+      ['t3zero', 'a destroy_zero of the wrong type', d => { d.commands[d.commands.length - 1].MoveCall.typeArguments = [TOKEN] }, 'destroy_zero'],
+      ['t3', 'a GasCoin reference', d => { d.commands.find(c => c.MergeCoins).MergeCoins.sources.push({ $kind: 'GasCoin', GasCoin: true }) }, 'gas coin'],
+      ['t3', 'a budget above the cap + allowance', d => { d.gasData.budget = '100100001' }, 'gas budget'],
+      ['t3', 'a price above the cap', d => { d.gasData.price = '100001' }, 'gas price'],
+      ['t3', 'owner null', d => { d.gasData.owner = null }, 'gas owner'],
+    ]
+    test.each(cases)('%s: refuses %s', async (key, _n, mutate, message) => {
+      const data = await built(key)
+      mutate(data)
+      const o = await opts(key)
+      expect(() => verifyTokenTransfer(data, o)).toThrow(message)
+    })
+    test('a planned Coin of another type is refused even without a redeem (T3)', async () => {
+      const data = await built('t3')
+      const plan = { ...plans.t3, coins: [coin(1, 400, USDC_COIN), plans.t3.coins[1]] }
+      const o = await opts('t3')
+      expect(() => verifyTokenTransfer(data, { ...o, plan })).toThrow('not a Coin<token>')
+    })
+  })
+})
+
+describe('X1-003: token decimals come from the node', () => {
+  let log
+  beforeEach(() => {
+    log = jest.spyOn(console, 'log').mockImplementation(() => undefined)
+  })
+  afterEach(() => log.mockRestore())
+  const run = (client, extra = {}, { amount = '1', ftoken = UNLISTED } = {}) =>
+    ftTransfer({ amount, receiver: RECEIVER, network: 'testnet', privateKey: KEY, ftoken, client, ...extra })
+  const mk = (decimals, listed = false) => fakeClient({
+    balance: bal(5000000000000, 5000000000000, 0),
+    coins: [listed ? tcoin(1, 5000000000000) : ucoin(1, 5000000000000)],
+    decimals,
+    symbol: 'TOK',
+  })
+  const amountOf = async client => {
+    const data = await txDataOf(client.executed[0])
+    return u64Of(data, data.commands.find(c => c.SplitCoins).SplitCoins.amounts[0])
+  }
+
+  test('-y with a token nobody vouches for is refused', async () => {
+    const client = mk(6)
+    await expect(run(client, { yes: true })).rejects.toThrow(/Refusing to send[\s\S]*--decimals 6/)
+    expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
+  })
+  test('-y --decimals N equal to the node: sent', async () => {
+    const client = mk(6)
+    await run(client, { yes: true, decimals: '6' })
+    expect(await amountOf(client)).toBe(1000000n)
+  })
+  test('--decimals different from the node (a lying node) is refused, with or without -y', async () => {
+    for (const extra of [{ yes: true, decimals: 6 }, { decimals: '6', confirm: async () => true }]) {
+      const client = mk(12)
+      // eslint-disable-next-line no-await-in-loop
+      await expect(run(client, extra)).rejects.toThrow(/reports 12 decimals[\s\S]*--decimals 6/)
+      expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
+    }
+  })
+  test('a listed token with the right decimals is sent with -y and no flag', async () => {
+    const client = mk(6, true)
+    await run(client, { yes: true }, { ftoken: USDT })
+    expect(await amountOf(client)).toBe(1000000n)
+  })
+  test('a listed token whose decimals the node changes is refused, even with a confirm', async () => {
+    const client = mk(12, true)
+    await expect(run(client, { yes: true }, { ftoken: USDT })).rejects.toThrow(/reports 12 decimals for USDT but it has 6/)
+    await expect(run(client, { confirm: async () => true }, { ftoken: USDT })).rejects.toThrow(/reports 12 decimals/)
+    expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
+  })
+  test('--decimals that is wrong for a listed token is refused', async () => {
+    const client = mk(6, true)
+    await expect(run(client, { yes: true, decimals: 9 }, { ftoken: USDT })).rejects.toThrow(/reports 6 decimals/)
+  })
+  test('without -y the amount, base units, decimals, symbol and coin type are confirmed first', async () => {
+    const client = mk(6)
+    const confirm = jest.fn(async message => {
+      expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
+      expect(message).toContain('Sending 1 TOK = 1000000 base units (decimals = 6')
+      expect(message).toContain(UNLISTED)
+      expect(message).toContain('come from the node')
+      return true
+    })
+    await run(client, { confirm })
+    expect(confirm).toHaveBeenCalledTimes(1)
+    expect(await amountOf(client)).toBe(1000000n)
+  })
+  test('declining the decimals confirmation sends nothing', async () => {
+    const client = mk(6)
+    await expect(run(client, { confirm: async () => false })).rejects.toThrow('Cancelled')
+    expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
+  })
+  test('neither -y nor a confirm callback (library use) is refused', async () => {
+    const client = mk(6)
+    await expect(run(client)).rejects.toThrow('Refusing to send')
+  })
+  test('a node that inflates decimals 6 -> 12 is caught by --decimals 6 before any amount is built', async () => {
+    const client = mk(12)
+    await expect(run(client, { yes: true, decimals: 6 })).rejects.toThrow('nothing was sent')
+    expect(client.getBalance).toHaveBeenCalled()
+    expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
+  })
+  test('max does not depend on the decimals, so it only needs the usual confirmation', async () => {
+    const client = mk(6)
+    await run(client, { yes: true }, { amount: 'max' })
+    expect(await amountOf(client)).toBe(5000000000000n)
+  })
+  test.each(['abc', '1.5', '-1', '39'])('an invalid --decimals %s is refused', async d => {
+    await expect(run(mk(6), { yes: true, decimals: d })).rejects.toThrow('Invalid --decimals')
+  })
+  test('the built in list has USDC / USDT with their decimals', () => {
+    expect(KNOWN_TOKEN_DECIMALS.length).toBeGreaterThanOrEqual(4)
+    expect(KNOWN_TOKEN_DECIMALS.every(t => t.decimals === 6 && /^0x[0-9a-f]{64}::/.test(t.coinType))).toBe(true)
+  })
+  test('checkNodeDecimals returns flag / list / null', async () => {
+    const { normalizeStructTag } = await loadSdk()
+    expect(checkNodeDecimals({ ftoken: UNLISTED, network: 'testnet', nodeDecimals: 6, normalizeStructTag })).toBeNull()
+    expect(checkNodeDecimals({ ftoken: UNLISTED, network: 'testnet', nodeDecimals: 6, userDecimals: '6', normalizeStructTag })).toBe('flag')
+    expect(checkNodeDecimals({ ftoken: USDT, network: 'testnet', nodeDecimals: 6, normalizeStructTag })).toBe('list')
+    // an entry only counts on its own network
+    expect(checkNodeDecimals({ ftoken: USDT, network: 'mainnet', nodeDecimals: 6, normalizeStructTag })).toBeNull()
+    const mainnetUsdc = KNOWN_TOKEN_DECIMALS.find(t => t.network === 'mainnet' && t.symbol === 'USDC').coinType
+    expect(checkNodeDecimals({ ftoken: mainnetUsdc, network: 'mainnet', nodeDecimals: 6, normalizeStructTag })).toBe('list')
+    expect(checkNodeDecimals({ ftoken: mainnetUsdc, network: 'testnet', nodeDecimals: 6, normalizeStructTag })).toBeNull()
+    expect(() => checkNodeDecimals({ ftoken: mainnetUsdc, network: 'mainnet', nodeDecimals: 12, normalizeStructTag })).toThrow('has 6')
+  })
+})
+
+describe('X1-004 / M-002: gas coin path price and the receipt digest', () => {
+  let log
+  beforeEach(() => {
+    log = jest.spyOn(console, 'log').mockImplementation(() => undefined)
+  })
+  afterEach(() => log.mockRestore())
+  const sui = (client, amount = '1') =>
+    transfer({ amount, receiver: RECEIVER, network: 'testnet', privateKey: KEY, client })
+  const gasCoinClient = node => fakeClient({ balance: bal(3000000000, 3000000000, 0), coins: [coin(1, 3000000000)], node: { ab: 0n, ...node } })
+
+  test('X1-004: the gas coin path refuses a price above the cap', async () => {
+    const client = gasCoinClient({ price: '100001' })
+    await expect(sui(client)).rejects.toThrow(/implausible gas price/)
+    expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
+  })
+  test('X1-004: the gas coin path refuses a zero price', async () => {
+    const client = gasCoinClient({ price: '0' })
+    await expect(sui(client)).rejects.toThrow(/implausible gas price/)
+  })
+  test('X1-004: the budget allowance follows the real number of gas Coins (1000 units x price each beyond the first)', async () => {
+    const ok = gasCoinClient({ gasCoins: 3, gasCoinBudget: 102000000n })
+    await sui(ok)
+    const bad = gasCoinClient({ gasCoins: 3, gasCoinBudget: 102000001n })
+    await expect(sui(bad)).rejects.toThrow(/at most 102000000 expected for 3 gas Coin/)
+    expect(bad.signAndExecuteTransaction).not.toHaveBeenCalled()
+  })
+  test.each([
+    ['an escape sequence', '4HgUqBDR2bdAUm2C7JpsiCH4SW4pJewudjt4QSLreZX\x1b[2K'],
+    ['a newline', '4HgUqBDR2bdAUm2C7JpsiCH4SW4pJewudjt4QSLreZX\n'],
+    ['too short', '4HgUqBDR2bdAUm2C7'],
+    ['too long', '4HgUqBDR2bdAUm2C7JpsiCH4SW4pJewudjt4QSLreZXLL1'],
+    ['characters outside Base58 (0, O, I, l)', '0HgUqBDR2bdAUm2C7JpsiCH4SW4pJewudjt4QSLreZXL'],
+    ['not a string', 12345],
+  ])('M-002: a digest with %s is refused and no link is printed', async (_n, digest) => {
+    const client = fakeClient({
+      balance: bal(3000000000, 3000000000, 0),
+      coins: [coin(1, 3000000000)],
+      node: { ab: 0n },
+      execute: () => ({ $kind: 'Transaction', Transaction: { digest } }),
+    })
+    await expect(sui(client)).rejects.toThrow('malformed transaction digest')
+    expect(log.mock.calls.map(c => c.join(' ')).join('\n')).not.toContain('suiscan')
+  })
+  test('M-002: the token path checks the digest too', async () => {
+    const client = fakeClient({
+      balance: bal(1000000, 0, 1000000),
+      execute: () => ({ $kind: 'Transaction', Transaction: { digest: 'x\x1b[2Kfake' } }),
+    })
+    await expect(ftTransfer({ amount: '0.4', receiver: RECEIVER, network: 'testnet', privateKey: KEY, ftoken: USDT, client }))
+      .rejects.toThrow('malformed transaction digest')
+  })
+  test('M-002: a 43 and a 44 character Base58 digest are accepted', async () => {
+    for (const digest of ['4HgUqBDR2bdAUm2C7JpsiCH4SW4pJewudjt4QSLreZX', DIGEST_OK]) {
+      const client = fakeClient({
+        balance: bal(3000000000, 3000000000, 0),
+coins: [coin(1, 3000000000)],
+node: { ab: 0n },
+        execute: () => ({ $kind: 'Transaction', Transaction: { digest } }),
+      })
+      // eslint-disable-next-line no-await-in-loop
+      await sui(client)
+      expect(log.mock.calls.map(c => c.join(' ')).join('\n')).toContain(digest)
+    }
+  })
+})
+
+describe('SUI verify: gas owner, expiration, unused inputs (X1-005)', () => {
+  const OWNER = `0x${'cd'.repeat(32)}`
+  const coins = [coin(1, 400), coin(2, 300)]
+  const plan = planSuiFunding({ amount: 500n, addressBalance: 120n, coins, gasBudget: 50n })
+  const built = async () => {
+    const { Transaction } = await loadSdk()
+    const tx = new Transaction()
+    tx.setSender(OWNER)
+    buildSuiTransfer(tx, { plan, amount: 500n, receiver: RECEIVER })
+    const data = JSON.parse(JSON.stringify(tx.getData()))
+    data.gasData = { payment: [], budget: '50', price: '1000', owner: OWNER }
+    return data
+  }
+  const o = { plan, amount: 500n, receiver: RECEIVER, owner: OWNER, maxBudget: 50n, maxPrice: 2000n }
+  test('owner null, undefined or missing sender is refused', async () => {
+    for (const mutate of [d => { d.gasData.owner = null }, d => { delete d.gasData.owner }, d => { d.sender = null }]) {
+      // eslint-disable-next-line no-await-in-loop
+      const data = await built()
+      mutate(data)
+      expect(() => verifySuiTransfer(data, o)).toThrow('sender or gas owner')
+    }
+  })
+  test('expiration: None / null / a one epoch window pass; wide windows and other kinds fail', async () => {
+    for (const [exp, ok] of [
+      [null, true],
+      [{ $kind: 'None', None: true }, true],
+      [{ $kind: 'ValidDuring', ValidDuring: { minEpoch: '10', maxEpoch: '11' } }, true],
+      [{ $kind: 'Validity', Validity: { minEpoch: '1306', maxEpoch: '1307' } }, true],
+      [{ $kind: 'Validity', Validity: { minEpoch: '1', maxEpoch: '1307' } }, false],
+      [{ $kind: 'ValidDuring', ValidDuring: { minEpoch: '10', maxEpoch: '13' } }, false],
+      [{ $kind: 'ValidDuring', ValidDuring: { minEpoch: '11', maxEpoch: '10' } }, false],
+      [{ $kind: 'Epoch', Epoch: '10' }, false],
+    ]) {
+      // eslint-disable-next-line no-await-in-loop
+      const data = await built()
+      data.expiration = exp
+      if (ok) expect(() => verifySuiTransfer(data, o)).not.toThrow()
+      else expect(() => verifySuiTransfer(data, o)).toThrow('expiration')
+    }
+  })
+  test('an extra Pure input is refused', async () => {
+    const data = await built()
+    data.inputs.push({ $kind: 'Pure', Pure: { bytes: Buffer.alloc(8).toString('base64') } })
+    expect(() => verifySuiTransfer(data, o)).toThrow('not used by any command')
+  })
+})
+
+describe('review fixes: gas Coin allowance, T3 type check, always confirm', () => {
+  let log
+  beforeEach(() => {
+    log = jest.spyOn(console, 'log').mockImplementation(() => undefined)
+  })
+  afterEach(() => log.mockRestore())
+  const suiRun = (client, amount = '1') =>
+    transfer({ amount, receiver: RECEIVER, network: 'testnet', privateKey: KEY, client })
+  const tokRun = (client, extra = {}, amount = '0.4') =>
+    ftTransfer({ amount, receiver: RECEIVER, network: 'testnet', privateKey: KEY, ftoken: USDT, client, ...extra })
+  const gasCoinClient = node => fakeClient({ balance: bal(3000000000, 3000000000, 0), coins: [coin(1, 3000000000)], node: { ab: 0n, ...node } })
+
+  describe('X1-004: the node puts every SUI Coin into the payment', () => {
+    test('200 Coins at the normal price: the node budget (base + 199 x 600 x 1000) is accepted, SUI gas coin path', async () => {
+      const budget = 2988000n + 199n * 600000n
+      const client = gasCoinClient({ gasCoins: 200, gasCoinBudget: budget })
+      await suiRun(client)
+      expect((await txDataOf(client.executed[0])).gasData.payment).toHaveLength(200)
+    })
+    test('200 Coins at the normal price: accepted on the token path too', async () => {
+      const client = fakeClient({ balance: bal(1000000, 0, 1000000), node: { ab: 0n, spareCoins: 200 } })
+      await tokRun(client)
+      expect((await txDataOf(client.executed[0])).gasData.payment).toHaveLength(200)
+    })
+    test('256 Coins is the most the node uses and is accepted', async () => {
+      const client = gasCoinClient({ gasCoins: 256, gasCoinBudget: 2988000n + 255n * 600000n })
+      await suiRun(client)
+      expect(client.executed).toHaveLength(1)
+    })
+    test('a doubled reference price (2000) still lets 200 Coins through', async () => {
+      const client = gasCoinClient({ gasCoins: 200, price: '2000', gasCoinBudget: 5976000n + 199n * 1200000n })
+      await suiRun(client)
+      expect(client.executed).toHaveLength(1)
+    })
+    test('a price above the cap is still refused with 200 Coins', async () => {
+      const client = gasCoinClient({ gasCoins: 200, price: '100001', gasCoinBudget: 2988000n })
+      await expect(suiRun(client)).rejects.toThrow(/gas price/)
+      expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
+    })
+    test('a total above the cap + allowance (0.1 SUI + 199 x 1000 x price) is refused', async () => {
+      const ok = gasCoinClient({ gasCoins: 200, gasCoinBudget: 100000000n + 199n * 1000000n })
+      await suiRun(ok)
+      const bad = gasCoinClient({ gasCoins: 200, gasCoinBudget: 100000000n + 199n * 1000000n + 1n })
+      await expect(suiRun(bad)).rejects.toThrow(/implausible gas budget/)
+      expect(bad.signAndExecuteTransaction).not.toHaveBeenCalled()
+    })
+    test('the allowance is computed with at most 3000 per unit, whatever the (capped) price is', async () => {
+      // price 50000 is under the price cap, but the allowance uses 3000: 2 extra Coins = 2 x 1000 x 3000
+      const limit = 100000000n + 2n * 1000n * 3000n
+      const ok = gasCoinClient({ gasCoins: 3, price: '50000', gasCoinBudget: limit })
+      await suiRun(ok)
+      const bad = gasCoinClient({ gasCoins: 3, price: '50000', gasCoinBudget: limit + 1n })
+      await expect(suiRun(bad)).rejects.toThrow(/implausible gas budget/)
+      expect(bad.signAndExecuteTransaction).not.toHaveBeenCalled()
+    })
+    test('below 3000 the real price is used', async () => {
+      const limit = 100000000n + 2n * 1000n * 2500n
+      await suiRun(gasCoinClient({ gasCoins: 3, price: '2500', gasCoinBudget: limit }))
+      await expect(suiRun(gasCoinClient({ gasCoins: 3, price: '2500', gasCoinBudget: limit + 1n }))).rejects.toThrow(/implausible gas budget/)
+    })
+    test('a gas owner that is not the sender is refused on the gas coin path', async () => {
+      for (const owner of [null, `0x${'ef'.repeat(32)}`]) {
+        const client = gasCoinClient({ tamper: d => { d.gasData.owner = owner } })
+        // eslint-disable-next-line no-await-in-loop
+        await expect(suiRun(client)).rejects.toThrow('sender or gas owner')
+        expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
+      }
+    })
+    test('a changed sender is refused on the gas coin path', async () => {
+      const client = gasCoinClient({ tamper: d => { d.sender = `0x${'ef'.repeat(32)}`; d.gasData.owner = d.sender } })
+      await expect(suiRun(client)).rejects.toThrow('sender or gas owner')
+    })
+    test('257 Coins, or two reservations, are refused', async () => {
+      await expect(suiRun(gasCoinClient({ gasCoins: 257 }))).rejects.toThrow(/implausible gas budget|too many/)
+    })
+
+    describe('payment shapes (verifyTokenTransfer)', () => {
+      const OWNER = `0x${'cd'.repeat(32)}`
+      const plan = planTokenFunding({ amount: 100n, addressBalance: 150n, coins: [] })
+      const ref = (n, version = '1') => ({ objectId: `0x${String(n + 1000).padStart(64, '0')}`, version, digest: '11111111111111111111111111111111' })
+      const verifyWith = async (payment, budget = '3000000', price = '1000') => {
+        const { Transaction, normalizeStructTag } = await loadSdk()
+        const tx = new Transaction()
+        tx.setSender(OWNER)
+        buildTokenTransfer(tx, { plan, amount: 100n, receiver: RECEIVER, ftoken: USDT })
+        const data = JSON.parse(JSON.stringify(tx.getData()))
+        data.gasData = { payment, budget, price, owner: OWNER }
+        return () => verifyTokenTransfer(data, { plan, amount: 100n, receiver: RECEIVER, owner: OWNER, ftoken: USDT, normalizeStructTag })
+      }
+      test('256 Coins + 1 reservation (version 0) pass; the reservation is not counted as a Coin', async () => {
+        const payment = [ref(0, '0'), ...Array.from({ length: 256 }, (_, n) => ref(n + 1))]
+        expect(await verifyWith(payment, String(3000000n + 255n * 1000000n))).not.toThrow()
+        // 257 Coins would need one more unit of allowance and is over the Coin limit anyway
+        const tooMany = [...payment, ref(999)]
+        expect(await verifyWith(tooMany, '3000000')).toThrow('too many gas payment objects')
+      })
+      test('two reservations are refused', async () => {
+        expect(await verifyWith([ref(1, '0'), ref(2, '0')])).toThrow('too many gas payment objects')
+      })
+      test('the reservation adds no allowance', async () => {
+        // 1 Coin + 1 reservation: allowance 0, so only 0.1 SUI is allowed
+        expect(await verifyWith([ref(1, '0'), ref(2)], '100000000')).not.toThrow()
+        expect(await verifyWith([ref(1, '0'), ref(2)], '100000001')).toThrow('gas budget')
+      })
+    })
+  })
+
+  describe('X1-002: T3 makes the chain check the Coin type (value<T>)', () => {
+    test('T3 starts with 0x2::coin::value<token>(primary)', async () => {
+      const client = fakeClient({ balance: bal(1000000, 1000000, 0), coins: [tcoin(1, 600000), tcoin(2, 400000)] })
+      await tokRun(client, { yes: true }, '0.7')
+      const data = await txDataOf(client.executed[0])
+      const first = data.commands[0].MoveCall
+      expect([first.package.replace(/^0x0*/, ''), first.module, first.function]).toEqual(['2', 'coin', 'value'])
+      expect(first.typeArguments[0]).toContain('usdt::USDT')
+      expect(data.commands.map(c => c.$kind)).toEqual(['MoveCall', 'MergeCoins', 'SplitCoins', 'TransferObjects'])
+    })
+    test('T1 and T2 do not need it (redeem / merge already pin the type)', async () => {
+      const client = fakeClient({ balance: bal(1000000, 0, 1000000) })
+      await tokRun(client, { yes: true })
+      expect((await txDataOf(client.executed[0])).commands.map(c => c.$kind)).toEqual(['MoveCall', 'TransferObjects'])
+    })
+    describe('verifyTokenTransfer', () => {
+      const OWNER = `0x${'cd'.repeat(32)}`
+      const tcoins = [tcoin(1, 400), tcoin(2, 300)]
+      const plan = planTokenFunding({ amount: 500n, addressBalance: 0n, coins: tcoins })
+      const built = async () => {
+        const { Transaction, normalizeStructTag } = await loadSdk()
+        const tx = new Transaction()
+        tx.setSender(OWNER)
+        buildTokenTransfer(tx, { plan, amount: 500n, receiver: RECEIVER, ftoken: USDT })
+        const data = JSON.parse(JSON.stringify(tx.getData()))
+        data.gasData = { payment: [], budget: '3000000', price: '1000', owner: OWNER }
+        return { data, o: { plan, amount: 500n, receiver: RECEIVER, owner: OWNER, ftoken: USDT, normalizeStructTag } }
+      }
+      test('as built passes', async () => {
+        const { data, o } = await built()
+        expect(() => verifyTokenTransfer(data, o)).not.toThrow()
+      })
+      test.each([
+        ['the check is missing', d => { d.commands.shift() }],
+        ['the check is on another type', d => { d.commands[0].MoveCall.typeArguments = [TOKEN] }],
+        ['the check is another function', d => { d.commands[0].MoveCall.function = 'zero' }],
+        ['the check is on another package', d => { d.commands[0].MoveCall.package = '0x3' }],
+        ['the check has no argument', d => { d.commands[0].MoveCall.arguments = [] }],
+        ['the check is on another Coin', d => { d.commands[0].MoveCall.arguments = [d.commands[1].MergeCoins.sources[0]] }],
+        ['the check has an extra argument', d => { d.commands[0].MoveCall.arguments.push(d.commands[0].MoveCall.arguments[0]) }],
+      ])('refused when %s', async (_n, mutate) => {
+        const { data, o } = await built()
+        mutate(data)
+        expect(() => verifyTokenTransfer(data, o)).toThrow(/value<T>|merge|command|unexpected/)
+      })
+    })
+  })
+
+  describe('X1-003: without -y the user is always asked; a listed token is not an exception', () => {
+    test('a listed token with the right decimals is still confirmed, and the line says why it is trusted', async () => {
+      const client = fakeClient({ balance: bal(5000000, 0, 5000000) })
+      const confirm = jest.fn(async () => true)
+      await tokRun(client, { confirm }, '1')
+      expect(confirm).toHaveBeenCalledTimes(1)
+      expect(confirm.mock.calls[0][0]).toContain('Sending 1 USDT = 1000000 base units (decimals = 6')
+      expect(confirm.mock.calls[0][0]).toContain('built in token list')
+    })
+    test('--decimals is confirmed too, naming the flag', async () => {
+      const client = fakeClient({ balance: bal(5000000, 0, 5000000) })
+      const confirm = jest.fn(async () => true)
+      await tokRun(client, { confirm, decimals: 6 }, '1')
+      expect(confirm.mock.calls[0][0]).toContain('--decimals')
+    })
+    test('declining for a listed token sends nothing', async () => {
+      const client = fakeClient({ balance: bal(5000000, 0, 5000000) })
+      await expect(tokRun(client, { confirm: async () => false }, '1')).rejects.toThrow('Cancelled')
+      expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
+    })
+    test('-y never asks', async () => {
+      const client = fakeClient({ balance: bal(5000000, 0, 5000000) })
+      const confirm = jest.fn(async () => true)
+      await tokRun(client, { confirm, yes: true }, '1')
+      expect(confirm).not.toHaveBeenCalled()
+    })
+    test('a mainnet-only entry does not vouch on testnet', async () => {
+      const mainnetUsdc = KNOWN_TOKEN_DECIMALS.find(t => t.network === 'mainnet' && t.symbol === 'USDC').coinType
+      const coinType = `0x0000000000000000000000000000000000000000000000000000000000000002::coin::Coin<${mainnetUsdc}>`
+      const client = fakeClient({ balance: bal(5000000, 5000000, 0), coins: [coin(1, 5000000, coinType)] })
+      await expect(ftTransfer({ amount: '1', receiver: RECEIVER, network: 'testnet', privateKey: KEY, ftoken: mainnetUsdc, client, yes: true }))
+        .rejects.toThrow('Refusing to send')
+    })
   })
 })

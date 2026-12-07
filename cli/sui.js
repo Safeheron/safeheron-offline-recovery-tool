@@ -7,7 +7,7 @@ const {
 } = require('@safeheron/master-key-derive')
 const BigNumber = require('bignumber.js')
 
-const { logReceipt } = require('./utils')
+const { logReceipt, isMaxAmount } = require('./utils')
 const { validateCustomRpcUrl } = require('./rpc')
 
 const SUI_ADDRESS_LENGTH = 32 // 32 bytes = 64 hex chars
@@ -157,7 +157,16 @@ const executeAndVerify = async (client, tx, signer) => {
       `Unexpected execution result from node: ${sanitize(JSON.stringify(result), 300)}`
     )
   }
-  return result.Transaction.digest
+  // The digest ends up in a link that is printed: only a Base58 digest of the
+  // right length may pass, whatever the node sent.
+  const { digest } = result.Transaction
+  if (typeof digest !== 'string' || !/^[1-9A-HJ-NP-Za-km-z]{43,44}$/.test(digest)) {
+    throw new Error(
+      `The node returned a malformed transaction digest (${sanitize(digest, 80)}); ` +
+        'the transaction may or may not have been executed, check the explorer for the sender address before retrying.'
+    )
+  }
+  return digest
 }
 
 /**
@@ -281,6 +290,16 @@ const buildTokenTransfer = (tx, { plan, amount, receiver, ftoken }) => {
   // T2 / T3: work on a primary Coin object.
   const [first, ...rest] = plan.coins
   const primary = coinInput(tx, first)
+  if (plan.kind === 'T3') {
+    // Nothing else makes the chain look at the Coin type: split / merge /
+    // transfer are generic. value<T> only accepts a Coin<T>, so a Coin the
+    // node mislabeled as this token aborts the transaction (only gas is lost).
+    tx.moveCall({
+      target: '0x2::coin::value',
+      typeArguments: [ftoken],
+      arguments: [primary],
+    })
+  }
   const sources = rest.map(coin => coinInput(tx, coin))
   if (plan.kind === 'T2') {
     sources.push(withdrawAsCoin())
@@ -337,6 +356,16 @@ const isNativeCoinType = (coinType, normalizeStructTag) => {
 }
 
 /**
+ * The most SUI that can be sent when `gasBudget` is reserved for gas:
+ * address balance + every Coin object - gas budget (0 when nothing is left).
+ */
+const maxSuiAmount = ({ addressBalance, coins, gasBudget }) => {
+  const coinSum = coins.reduce((sum, coin) => sum + BigInt(coin.balance), 0n)
+  const total = addressBalance + coinSum
+  return total > gasBudget ? total - gasBudget : 0n
+}
+
+/**
  * Decide how a native SUI transfer is funded when the address balance can
  * pay the gas budget `gasBudget` (the node pays gas from the address balance
  * only while `addressBalance - withdrawn >= gasBudget`).
@@ -360,7 +389,7 @@ const planSuiFunding = ({ amount, addressBalance, coins, gasBudget }) => {
   const coinSum = coins.reduce((sum, coin) => sum + BigInt(coin.balance), 0n)
   if (withdraw + coinSum < amount) {
     const total = addressBalance + coinSum
-    const max = total > gasBudget ? total - gasBudget : 0n
+    const max = maxSuiAmount({ addressBalance, coins, gasBudget })
     throw new Error(
       `Insufficient SUI: need ${formatUnits(amount, SUI_DECIMALS)} + gas ` +
         `(budget ${formatUnits(gasBudget, SUI_DECIMALS)}), have ` +
@@ -390,26 +419,51 @@ const buildSuiTransfer = (tx, { plan, amount, receiver }) => {
   })
 }
 
-// Upper bounds for the gas of an address balance funded SUI transfer, applied
-// before signing so that a hostile node (`-r`) cannot make the transfer burn
-// the address balance as fees. The fee charged never exceeds the budget, so
-// MAX_SUI_GAS_BUDGET (0.1 SUI) bounds the loss: a plain transfer needs about
-// 0.003 SUI and even hundreds of merged Coin objects stay far below it.
+// Upper bounds for the gas of a transfer, applied before signing so that a
+// hostile node (`-r`) cannot make the transfer burn the wallet's SUI as fees.
+// The fee charged never exceeds the budget, so MAX_SUI_GAS_BUDGET (0.1 SUI)
+// bounds the loss: a plain transfer needs about 0.003 SUI and even hundreds of
+// merged Coin objects stay far below it.
 // MAX_SUI_GAS_PRICE is 100x today's reference gas price (1000 MIST); the
 // protocol's own cap (50 SUI per unit) is far too loose to help.
 const MAX_SUI_GAS_PRICE = 100000n
 const MAX_SUI_GAS_BUDGET = 100000000n
+// When the node pays gas with SUI Coin objects it puts every one of them (at
+// most 256, plus one address balance reservation, version 0) into the payment,
+// and each Coin beyond the first adds its loading cost to the budget: 600 gas
+// units, rounded up to 1000 here, times the gas price. The allowance is
+// computed from the Coins actually chosen and from the price the node gave
+// (never above MAX_ALLOWANCE_PRICE, 3x today's reference price: covers a
+// reference price up to about 5000).
+const GAS_UNITS_PER_EXTRA_COIN = 1000n
+const MAX_ALLOWANCE_PRICE = 3000n
+const MAX_GAS_COINS = 256
+const isReservationRef = ref => String(ref?.version) === '0'
+const countGasCoins = payment => payment.filter(ref => !isReservationRef(ref)).length
+const maxBudgetWithPayment = (payment, price) => {
+  const coins = countGasCoins(payment)
+  const unit = BigInt(price) < MAX_ALLOWANCE_PRICE ? BigInt(price) : MAX_ALLOWANCE_PRICE
+  return (
+    MAX_SUI_GAS_BUDGET +
+    BigInt(coins > 1 ? coins - 1 : 0) * GAS_UNITS_PER_EXTRA_COIN * unit
+  )
+}
+const paymentTooLarge = payment =>
+  countGasCoins(payment) > MAX_GAS_COINS || payment.length - countGasCoins(payment) > 1
+// A transaction is valid for about one epoch; anything wider is not what the
+// node normally returns.
+const MAX_EXPIRATION_EPOCHS = 2n
 
 const isSuiTypeTag = type => /^0x0*2::sui::SUI$/.test(String(type))
 const isSuiCoinType = type =>
   /^0x0*2::coin::Coin<0x0*2::sui::SUI>$/.test(String(type))
-const isFrameworkCall = (command, fn) =>
+const isFrameworkCall = (command, fn, isTypeTag) =>
   command?.$kind === 'MoveCall' &&
   /^0x0*2$/.test(String(command.MoveCall.package)) &&
   command.MoveCall.module === 'coin' &&
   command.MoveCall.function === fn &&
   command.MoveCall.typeArguments.length === 1 &&
-  isSuiTypeTag(command.MoveCall.typeArguments[0])
+  isTypeTag(command.MoveCall.typeArguments[0])
 
 /** A short key for a PTB argument: an owned object input by id, or a result. */
 const argKey = (data, arg) => {
@@ -438,48 +492,123 @@ const pureAddress = (data, arg) => {
   return bytes.length === 32 ? `0x${bytes.toString('hex')}` : null
 }
 
-/**
- * Re-check a resolved N1 / N2 transaction before it is signed.
- * - gas: paid from the sender's address balance only (no payment objects, no
- *   gas coin), budget <= `maxBudget` and <= MAX_SUI_GAS_BUDGET, price <=
- *   `maxPrice` and <= MAX_SUI_GAS_PRICE;
- * - funds: the only address balance withdrawal is the planned SUI one, from
- *   the sender; the only object inputs are the planned Coin objects;
- * - commands, exactly and nothing else:
- *     N1  redeem_funds<SUI>(withdrawal) ; TransferObjects([redeemed], receiver)
- *     N2  [redeem_funds<SUI>(withdrawal)] ; MergeCoins(primary, planned sources)*
- *         ; SplitCoins(primary, [amount]) ; TransferObjects([split result], receiver)
- *         ; [destroy_zero<SUI>(primary) when nothing is left]
- */
-const verifySuiTransfer = (
-  data,
-  { plan, amount, receiver, owner, maxBudget, maxPrice }
-) => {
-  const fail = why => {
-    throw new Error(`Refusing to sign the SUI transfer: ${why}`)
+/** Indexes of the inputs that some command refers to. */
+const referencedInputs = commands => {
+  const used = new Set()
+  const walk = value => {
+    if (Array.isArray(value)) {
+      value.forEach(walk)
+    } else if (value && typeof value === 'object') {
+      if (value.$kind === 'Input' && Number.isInteger(value.Input)) used.add(value.Input)
+      Object.values(value).forEach(walk)
+    }
   }
+  walk(commands)
+  return used
+}
+
+/**
+ * Gas, sender and expiration checks shared by every transfer that is signed:
+ * the sender and the gas owner are the wallet itself, budget and price stay
+ * under the hard caps (and under `maxBudget` / `maxPrice` when given), the
+ * gas objects are few and not used as inputs, and the transaction expires
+ * within a reasonable number of epochs.
+ */
+const checkGasAndExpiration = (data, fail, { owner, maxBudget, maxPrice, addressBalancePaysGas }) => {
   const { gasData } = data
-  if (!Array.isArray(gasData.payment) || gasData.payment.length !== 0) {
+  const { payment } = gasData
+  if (!Array.isArray(payment)) fail('the gas payment is missing')
+  if (addressBalancePaysGas && payment.length !== 0) {
     fail('the node chose Coin objects to pay gas')
   }
+  if (paymentTooLarge(payment)) fail('too many gas payment objects')
   if (JSON.stringify(data.commands).includes('GasCoin')) {
     fail('the transaction uses the gas coin')
   }
-  if (owner !== undefined) {
-    if (data.sender !== owner || (gasData.owner != null && gasData.owner !== owner)) {
-      fail('unexpected sender or gas owner')
-    }
+  // The gas owner must be named and be the sender (a missing owner is not
+  // accepted); callers pass `owner`, the wallet address, to pin the sender.
+  if (
+    !data.sender ||
+    gasData.owner !== data.sender ||
+    (owner !== undefined && data.sender !== owner)
+  ) {
+    fail('unexpected sender or gas owner')
   }
   const budget = BigInt(gasData.budget ?? 0)
   const price = BigInt(gasData.price ?? 0)
-  if (budget <= 0n || budget > MAX_SUI_GAS_BUDGET || (maxBudget !== undefined && budget > maxBudget)) {
+  const budgetCap = addressBalancePaysGas
+    ? MAX_SUI_GAS_BUDGET
+    : maxBudgetWithPayment(payment, price)
+  if (budget <= 0n || budget > budgetCap || (maxBudget !== undefined && budget > maxBudget)) {
     fail(`unexpected gas budget ${budget} MIST`)
   }
   if (price <= 0n || price > MAX_SUI_GAS_PRICE || (maxPrice !== undefined && price > maxPrice)) {
     fail(`unexpected gas price ${price} MIST`)
   }
+  const inputIds = new Set(
+    data.inputs.map(i => i.Object?.ImmOrOwnedObject?.objectId).filter(Boolean)
+  )
+  if (payment.some(ref => !ref?.objectId || inputIds.has(ref.objectId))) {
+    fail('a gas payment object is also used as an input')
+  }
+  const exp = data.expiration
+  const kind = exp?.$kind
+  if (exp != null && kind !== 'None') {
+    const window = exp.ValidDuring || exp.Validity
+    let ok = false
+    if (kind === 'ValidDuring' || kind === 'Validity') {
+      try {
+        const span = BigInt(window.maxEpoch) - BigInt(window.minEpoch)
+        ok = span >= 0n && span <= MAX_EXPIRATION_EPOCHS
+      } catch (e) {
+        ok = false
+      }
+    }
+    if (!ok) fail('unexpected transaction expiration')
+  }
+}
 
-  // Inputs: the planned withdrawal and the planned Coin objects only.
+/**
+ * Re-check a resolved transfer before it is signed (the bytes that are signed
+ * are the ones this was run on).
+ * - gas: see checkGasAndExpiration. With `addressBalancePaysGas` the node must
+ *   pay from the sender's address balance (no payment objects);
+ * - inputs: the planned withdrawal, the planned Coin objects and the two Pure
+ *   values the commands use; every input is referenced; nothing else;
+ * - commands, exactly and nothing else (Coin<X> is the coin being sent):
+ *     N1 / T1  redeem_funds<X>(withdrawal) ; TransferObjects([redeemed], receiver)
+ *     N2 / T2  redeem_funds<X>(withdrawal) ; MergeCoins(primary, planned sources
+ *              + the redeemed Coin)* ; SplitCoins(primary, [amount]) ;
+ *              TransferObjects([split result], receiver) ; [destroy_zero<X>(primary)]
+ *     T3       MergeCoins(primary, planned sources)* ; SplitCoins ; TransferObjects ;
+ *              [destroy_zero<X>(primary) when nothing is left]
+ */
+const verifyPlannedTransfer = (data, opts) => {
+  const {
+    plan, amount, receiver, owner, maxBudget, maxPrice,
+    label, isTypeTag, isCoinType, addressBalancePaysGas,
+  } = opts
+  const fail = why => {
+    throw new Error(`Refusing to sign the ${label} transfer: ${why}`)
+  }
+  checkGasAndExpiration(data, fail, { owner, maxBudget, maxPrice, addressBalancePaysGas })
+
+  // Inputs: only the kinds the planned transfer uses, each one used.
+  if (
+    data.inputs.some(
+      i =>
+        !(
+          i.$kind === 'Pure' ||
+          i.$kind === 'FundsWithdrawal' ||
+          (i.$kind === 'Object' && i.Object?.ImmOrOwnedObject)
+        )
+    )
+  ) {
+    fail('unexpected kind of input')
+  }
+  const used = referencedInputs(data.commands)
+  if (data.inputs.some((_, n) => !used.has(n))) fail('an input is not used by any command')
+
   const withdrawals = data.inputs.filter(i => i.$kind === 'FundsWithdrawal')
   const withdrawn = withdrawals.map(i =>
     BigInt(i.FundsWithdrawal.reservation.MaxAmountU64)
@@ -491,11 +620,11 @@ const verifySuiTransfer = (
   if (
     withdrawals.some(
       i =>
-        !isSuiTypeTag(i.FundsWithdrawal.typeArg?.Balance) ||
+        !isTypeTag(i.FundsWithdrawal.typeArg?.Balance) ||
         i.FundsWithdrawal.withdrawFrom?.$kind !== 'Sender'
     )
   ) {
-    fail('the withdrawal is not SUI from the sender')
+    fail(`the withdrawal is not ${label === 'SUI' ? 'SUI' : 'the token'} from the sender`)
   }
   const plannedIds = plan.coins.map(coin => coin.objectId)
   const objectIds = data.inputs
@@ -508,7 +637,7 @@ const verifySuiTransfer = (
   const cmds = data.commands
   let i = 0
   const isRedeem = command =>
-    isFrameworkCall(command, 'redeem_funds') &&
+    isFrameworkCall(command, 'redeem_funds', isTypeTag) &&
     command.MoveCall.arguments.length === 1 &&
     command.MoveCall.arguments[0].$kind === 'Input' &&
     data.inputs[command.MoveCall.arguments[0].Input]?.$kind === 'FundsWithdrawal'
@@ -523,24 +652,40 @@ const verifySuiTransfer = (
     }
   }
 
-  if (plan.kind === 'N1') {
+  const direct = plan.kind === 'N1' || plan.kind === 'T1'
+  const topUp = plan.kind === 'N2' || plan.kind === 'T2'
+  if (!direct && !topUp && plan.kind !== 'T3') fail(`unknown plan ${plan.kind}`)
+
+  if (direct) {
     if (plan.withdraw !== amount || cmds.length !== 2 || !isRedeem(cmds[0])) {
-      fail('unexpected N1 commands')
+      fail(`unexpected ${plan.kind} commands`)
     }
     checkTransfer(cmds[1], 'result:0,0')
     return
   }
 
-  // The redeemed Coin<SUI> is merged into the primary Coin, which makes the
-  // chain reject any planned Coin that is not SUI; without it nothing would.
-  if (plan.withdraw <= 0n || !isRedeem(cmds[0])) {
-    fail('unexpected N2 commands: an address balance redeem is required')
+  // With a top up the redeemed Coin is merged into the primary Coin, which
+  // makes the chain reject any planned Coin of another type; without a
+  // redeem (T3) nothing on chain would, so the type is checked here too.
+  if (topUp && (plan.withdraw <= 0n || !isRedeem(cmds[0]))) {
+    fail(`unexpected ${plan.kind} commands: an address balance redeem is required`)
   }
-  if (plan.coins.length === 0 || plan.coins.some(coin => !isSuiCoinType(coin.type))) {
-    fail('a planned Coin object is not a Coin<SUI>')
+  if (plan.coins.length === 0 || plan.coins.some(coin => !isCoinType(coin.type))) {
+    fail(`a planned Coin object is not a Coin<${label === 'SUI' ? 'SUI' : 'token'}>`)
+  }
+  if (!topUp) {
+    // T3: the chain-side type check on the primary Coin comes first.
+    const check = cmds[0]
+    if (
+      !isFrameworkCall(check, 'value', isTypeTag) ||
+      check.MoveCall.arguments.length !== 1 ||
+      argKey(data, check.MoveCall.arguments[0]) !== `object:${plan.coins[0].objectId}`
+    ) {
+      fail('coin::value<T> check of the primary Coin expected')
+    }
   }
   const expectedSources = plannedIds.slice(1).map(id => `object:${id}`)
-  expectedSources.push('result:0,0')
+  if (topUp) expectedSources.push('result:0,0')
   i = 1
   const primary = `object:${plannedIds[0]}`
   const sources = []
@@ -566,7 +711,7 @@ const verifySuiTransfer = (
   if (plan.remainder === 0n) {
     const destroy = cmds[i]
     if (
-      !isFrameworkCall(destroy, 'destroy_zero') ||
+      !isFrameworkCall(destroy, 'destroy_zero', isTypeTag) ||
       destroy.MoveCall.arguments.length !== 1 ||
       argKey(data, destroy.MoveCall.arguments[0]) !== primary
     ) {
@@ -575,6 +720,38 @@ const verifySuiTransfer = (
     i += 1
   }
   if (i !== cmds.length) fail('unexpected extra commands')
+}
+
+/** SUI: an N1 / N2 transfer whose gas the address balance pays. */
+const verifySuiTransfer = (data, opts) =>
+  verifyPlannedTransfer(data, {
+    ...opts,
+    label: 'SUI',
+    isTypeTag: isSuiTypeTag,
+    isCoinType: isSuiCoinType,
+    addressBalancePaysGas: true,
+  })
+
+/**
+ * A token transfer (T1 / T2 / T3). Gas is paid by the node from the address
+ * balance or from SUI Coin objects, so payment objects are allowed (a few,
+ * bounded, never inputs). `normalizeStructTag` comes from the SDK.
+ */
+const verifyTokenTransfer = (data, { ftoken, normalizeStructTag, ...opts }) => {
+  const same = (a, b) => {
+    try {
+      return normalizeStructTag(a) === normalizeStructTag(b)
+    } catch (e) {
+      return false
+    }
+  }
+  return verifyPlannedTransfer(data, {
+    ...opts,
+    label: 'token',
+    isTypeTag: type => same(type, ftoken),
+    isCoinType: type => same(type, `0x2::coin::Coin<${normalizeStructTag(ftoken)}>`),
+    addressBalancePaysGas: false,
+  })
 }
 
 /**
@@ -612,21 +789,33 @@ const probeAddressBalanceGas = async (client, Transaction, sender, receiver) => 
 
 const MAX_GAS_ATTEMPTS = 3
 
-// Each gas payment object adds its loading cost to the budget (about
-// 0.0006 SUI at today's price, 256 objects at most), so the gas coin path
-// allows that on top of MAX_SUI_GAS_BUDGET: a wallet of many small Coin
-// objects must still be able to send.
-const GAS_COIN_LOADING_ALLOWANCE = 600000n
-
-/** Refuse to sign a gas coin transfer whose budget a node inflated. */
-const checkGasCoinBudget = gasData => {
+/**
+ * Refuse to sign a gas coin transfer whose budget or price a node inflated:
+ * the budget may exceed MAX_SUI_GAS_BUDGET only by the (small) loading cost of
+ * the gas payment objects that were actually chosen.
+ */
+const checkGasCoinBudget = (data, owner) => {
+  const { gasData } = data
+  if (!data.sender || data.sender !== owner || gasData.owner !== data.sender) {
+    throw new Error(
+      'Refusing to sign the SUI transfer: unexpected sender or gas owner; nothing was sent.'
+    )
+  }
   const budget = BigInt(gasData.budget ?? 0)
-  const objects = BigInt(gasData.payment?.length ?? 0)
-  const max = MAX_SUI_GAS_BUDGET + objects * GAS_COIN_LOADING_ALLOWANCE
-  if (budget > max) {
+  const price = BigInt(gasData.price ?? 0)
+  const payment = gasData.payment ?? []
+  const objects = countGasCoins(payment)
+  const max = maxBudgetWithPayment(payment, price)
+  if (budget <= 0n || budget > max || paymentTooLarge(payment)) {
     throw new Error(
       'Refusing to sign the SUI transfer: the node asks for an implausible gas budget ' +
-        `(${budget} MIST, at most ${max} expected for ${objects} gas object(s)); nothing was sent.`
+        `(${budget} MIST, at most ${max} expected for ${objects} gas Coin object(s)); nothing was sent.`
+    )
+  }
+  if (price <= 0n || price > MAX_SUI_GAS_PRICE) {
+    throw new Error(
+      'Refusing to sign the SUI transfer: the node asks for an implausible gas price ' +
+        `(${price} MIST, at most ${MAX_SUI_GAS_PRICE}); nothing was sent.`
     )
   }
 }
@@ -634,7 +823,10 @@ const checkGasCoinBudget = gasData => {
 const transfer = async config => {
   const { amount, receiver, network, privateKey, rpc } = config
   validateSuiAddress(receiver)
-  const bigIntAmount = toBaseUnits(amount, SUI_DECIMALS)
+  // `max`: send everything, i.e. total balance minus the gas budget. The
+  // amount is worked out below, once the node has said what gas costs.
+  const isMax = isMaxAmount(amount)
+  let bigIntAmount = isMax ? null : toBaseUnits(amount, SUI_DECIMALS)
   const { SuiGrpcClient, Transaction, MPCSigner } = await loadSdk()
   // `config.client` lets the unit tests inject a fake node client.
   const client = config.client || getClient(SuiGrpcClient, network, rpc)
@@ -642,10 +834,28 @@ const transfer = async config => {
   const owner = signer.toSuiAddress()
   const funds = await getFunds(client, owner, SUI_COIN_TYPE)
   console.log(`Balance: ${describeFunds(funds, 'SUI', SUI_DECIMALS)}`)
-  if (funds.total < bigIntAmount) {
+  if (isMax ? funds.total <= 0n : funds.total < bigIntAmount) {
     throw new Error(
-      `Insufficient SUI: need ${amount}, have ${describeFunds(funds, 'SUI', SUI_DECIMALS)}`
+      `Insufficient SUI: need ${isMax ? 'more than 0 plus gas' : amount}, ` +
+        `have ${describeFunds(funds, 'SUI', SUI_DECIMALS)}`
     )
+  }
+  if (isMax && !funds.splitKnown) {
+    throw new Error(
+      'The node did not report the coin objects / address balance split of SUI, ' +
+        'so the whole balance cannot be determined for max; nothing was sent. ' +
+        'Enter the amount instead of max.'
+    )
+  }
+  // For `max` the amount is only known now: show it, and let the caller (the
+  // CLI) ask for a last confirmation before anything is signed.
+  const announceMax = async (value, how) => {
+    if (!isMax) return
+    const line = `Max: sending ${formatUnits(value, SUI_DECIMALS)} SUI = ${value} MIST (${how})`
+    console.log(line)
+    if (typeof config.confirm === 'function' && !(await config.confirm(line))) {
+      throw new Error('Cancelled, nothing was sent.')
+    }
   }
   const report = digest =>
     logReceipt('SUI', `https://suiscan.xyz/${network}/tx/${digest}`)
@@ -654,19 +864,57 @@ const transfer = async config => {
   // address balance, via a reservation) and merges them into the address
   // balance (or, with no address balance, into one Coin).
   const viaGasCoin = async () => {
-    const tx = new Transaction()
-    const [coin] = tx.splitCoins(tx.gas, [tx.pure.u64(bigIntAmount)])
-    tx.transferObjects([coin], receiver)
-    // Build here, exactly as signAndExecuteTransaction would, so that the gas
-    // budget can be checked before signing.
-    tx.setSenderIfNotSet(owner)
-    let bytes
-    try {
-      bytes = await tx.build({ client })
-    } catch (err) {
-      throw withGasHint(err, funds)
+    const buildWith = async value => {
+      const tx = new Transaction()
+      const [coin] = tx.splitCoins(tx.gas, [tx.pure.u64(value)])
+      tx.transferObjects([coin], receiver)
+      // Build here, exactly as signAndExecuteTransaction would, so that the
+      // gas budget can be checked before signing.
+      tx.setSenderIfNotSet(owner)
+      let built
+      try {
+        built = await tx.build({ client })
+      } catch (err) {
+        throw withGasHint(err, funds)
+      }
+      const data = tx.getData()
+      checkGasCoinBudget(data, owner)
+      return { bytes: built, budget: BigInt(data.gasData.budget) }
     }
-    checkGasCoinBudget(tx.getData().gasData)
+    let bytes
+    if (!isMax) {
+      ({ bytes } = await buildWith(bigIntAmount))
+    } else {
+      // The budget does not depend on the amount: learn it from a 1 MIST
+      // build, send spendable - budget, and start over if the real build asks
+      // for more. `spendable` counts the Coin objects only: the gas coin always
+      // holds every Coin object, while how much of an address balance it holds
+      // was never verified, so that part is left alone.
+      const spendable = funds.coinBalance
+      let { budget } = await buildWith(1n)
+      for (let attempt = 1; attempt <= MAX_GAS_ATTEMPTS && !bytes; attempt += 1) {
+        bigIntAmount = spendable > budget ? spendable - budget : 0n
+        if (bigIntAmount <= 0n) {
+          throw new Error(
+            `Nothing to send: the Coin balance ${formatUnits(spendable, SUI_DECIMALS)} SUI ` +
+              `does not exceed the gas budget ${formatUnits(budget, SUI_DECIMALS)} SUI.`
+          )
+        }
+        // eslint-disable-next-line no-await-in-loop
+        const built = await buildWith(bigIntAmount)
+        if (built.budget <= budget) {
+          ({ bytes } = built)
+        } else {
+          budget = built.budget
+        }
+      }
+      if (!bytes) {
+        throw new Error(
+          `The gas budget kept changing after ${MAX_GAS_ATTEMPTS} attempts; nothing was sent.`
+        )
+      }
+      await announceMax(bigIntAmount, 'Coin objects minus the gas budget, gas paid by the gas coin')
+    }
     let digest
     try {
       digest = await executeAndVerify(client, bytes, signer)
@@ -715,6 +963,21 @@ const transfer = async config => {
       )
       return viaGasCoin()
     }
+    if (isMax) {
+      // Recomputed for every budget: the address balance covers the budget
+      // here, so the most that can go out is everything else.
+      bigIntAmount = maxSuiAmount({
+        addressBalance: funds.addressBalance,
+        coins,
+        gasBudget,
+      })
+      if (bigIntAmount <= 0n) {
+        throw new Error(
+          `Nothing to send: the balance ${formatUnits(funds.total, SUI_DECIMALS)} SUI ` +
+            `does not exceed the gas budget ${formatUnits(gasBudget, SUI_DECIMALS)} SUI.`
+        )
+      }
+    }
     const plan = planSuiFunding({
       amount: bigIntAmount,
       addressBalance: funds.addressBalance,
@@ -752,6 +1015,11 @@ const transfer = async config => {
           maxBudget: gasBudget,
           maxPrice,
         })
+        // eslint-disable-next-line no-await-in-loop
+        await announceMax(
+          bigIntAmount,
+          'address balance + Coin objects minus the gas budget'
+        )
         console.log(
           `Sending ${formatUnits(bigIntAmount, SUI_DECIMALS)} SUI (${plan.kind}): ` +
             `${formatUnits(plan.withdraw, SUI_DECIMALS)} from the address balance${
@@ -789,6 +1057,60 @@ const transfer = async config => {
   )
 }
 
+// Decimals of well known tokens, so that `-y` (no human looking at the
+// numbers) can check what the node reports. Sources: the mainnet coin types
+// are the ones Circle (native USDC) and the Sui Bridge / Wormhole (USDT)
+// publish for Sui; testnet USDC is Circle's testnet deployment. Testnet USDT
+// is NOT published by its issuer: it is just the test token the CLI tests use,
+// listed as an exception so that testnet runs work. All report 6 decimals in
+// their on-chain CoinMetadata (cross-checked against the public full nodes on
+// 2026-12-07; a node cannot vouch for itself, so any other entry must come
+// from the issuer's documentation). An entry only counts on its own network.
+const KNOWN_TOKEN_DECIMALS = [
+  { network: 'mainnet', symbol: 'USDC', decimals: 6, coinType: '0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e7::usdc::USDC' },
+  { network: 'mainnet', symbol: 'USDT', decimals: 6, coinType: '0x375f70cf2ae4c00bf37117d0c85a2c71545e6ee05c4a5c7d282cd66a4504b068::usdt::USDT' },
+  { network: 'mainnet', symbol: 'USDT (Wormhole)', decimals: 6, coinType: '0xc060006111016b8a020ad5b33834984a437aaa7d3c74c18e09a95d48aceab08c::coin::COIN' },
+  { network: 'testnet', symbol: 'USDC', decimals: 6, coinType: '0xa1ec7fc00a6f40db9693ad1415d0c193ad3906494428cf252621037bd7117e29::usdc::USDC' },
+  { network: 'testnet', symbol: 'USDT', decimals: 6, coinType: '0xaeb43b38a849ca57db490eea40d0d62ec76e57e9d0abbef83a688a257048969d::usdt::USDT' },
+]
+
+/**
+ * Compare the decimals the node reports with what the user passed
+ * (`--decimals N`) and with the built in list. Returns 'flag' / 'list' when a
+ * trusted value agrees with the node, null when nothing could vouch for it;
+ * throws when a trusted value disagrees (the node is lying or wrong).
+ */
+const checkNodeDecimals = ({ ftoken, network, nodeDecimals, userDecimals, normalizeStructTag }) => {
+  let trusted = null
+  if (userDecimals !== undefined && userDecimals !== null && userDecimals !== '') {
+    const n = Number(userDecimals)
+    if (!Number.isInteger(n) || n < 0 || n > 38) {
+      throw new Error(`Invalid --decimals ${sanitize(userDecimals)}: expected an integer from 0 to 38.`)
+    }
+    if (n !== nodeDecimals) {
+      throw new Error(
+        `The node reports ${nodeDecimals} decimals for this token but --decimals ${n} was given; ` +
+          'nothing was sent. Check the token and the RPC node.'
+      )
+    }
+    trusted = 'flag'
+  }
+  const key = normalizeStructTag(ftoken)
+  const known = KNOWN_TOKEN_DECIMALS.find(
+    t => t.network === network && normalizeStructTag(t.coinType) === key
+  )
+  if (known) {
+    if (known.decimals !== nodeDecimals) {
+      throw new Error(
+        `The node reports ${nodeDecimals} decimals for ${known.symbol} but it has ${known.decimals}; ` +
+          'nothing was sent. Check the RPC node.'
+      )
+    }
+    trusted = trusted || 'list'
+  }
+  return trusted
+}
+
 const ftTransfer = async config => {
   const { amount, receiver, network, privateKey, ftoken, rpc } = config
   validateSuiAddress(receiver)
@@ -815,6 +1137,23 @@ const ftTransfer = async config => {
   if (!Number.isInteger(decimals) || decimals < 0 || decimals > 38) {
     throw new Error(`Invalid token decimals reported by the node: ${sanitize(decimals)}`)
   }
+  // Every Coin object the node lists must be a Coin of this token: a node
+  // could slip in a Coin of another (valuable) token, which a plain
+  // split + transfer would happily send.
+  const coinTypeOf = type => {
+    try {
+      return normalizeStructTag(type)
+    } catch (e) {
+      return null
+    }
+  }
+  const expectedCoinType = normalizeStructTag(`0x2::coin::Coin<${normalizeStructTag(ftoken)}>`)
+  if (objects.some(coin => coinTypeOf(coin.type) !== expectedCoinType)) {
+    throw new Error(
+      `The node listed a Coin object that is not a Coin<${sanitize(ftoken, 120)}>; ` +
+        'nothing was sent. Check the RPC node.'
+    )
+  }
   const coinSum = objects.reduce((sum, coin) => sum + BigInt(coin.balance), 0n)
   // Without a reported split fall back to the Coin objects, which is the
   // behavior before address balances existed.
@@ -827,7 +1166,20 @@ const ftTransfer = async config => {
         splitKnown: false,
       }
   console.log(`Balance: ${describeFunds(funds, symbol, decimals)}`)
-  const bigIntAmount = toBaseUnits(amount, decimals)
+  // `max`: everything of the token (address balance + Coin objects); gas is
+  // paid in SUI, so it does not reduce the token amount.
+  const isMax = isMaxAmount(amount)
+  if (isMax && !reported.splitKnown) {
+    throw new Error(
+      `The node did not report the coin objects / address balance split of ${symbol}, ` +
+        'so the whole balance cannot be determined for max; nothing was sent. ' +
+        'Enter the amount instead of max.'
+    )
+  }
+  const bigIntAmount = isMax ? funds.total : toBaseUnits(amount, decimals)
+  if (isMax && bigIntAmount <= 0n) {
+    throw new Error(`Nothing to send: no ${symbol} balance, ${describeFunds(funds, symbol, decimals)}`)
+  }
   if (funds.total < bigIntAmount) {
     throw new Error(
       `Insufficient ${symbol}: need ${amount}, have ${describeFunds(funds, symbol, decimals)}`
@@ -845,18 +1197,64 @@ const ftTransfer = async config => {
     addressBalance: funds.addressBalance,
     coins: objects,
   })
-  console.log(
-    `Sending ${sanitize(amount)} ${symbol} = ${bigIntAmount} base units ` +
-      `(decimals = ${decimals}, coinType = ${sanitize(ftoken, 200)})`
-  )
+  const trustedDecimals = checkNodeDecimals({
+    ftoken,
+    network,
+    nodeDecimals: decimals,
+    userDecimals: config.decimals,
+    normalizeStructTag,
+  })
+  const sendingLine =
+    `Sending ${isMax ? formatUnits(bigIntAmount, decimals) : sanitize(amount)} ${symbol} = ` +
+    `${bigIntAmount} base units ` +
+    `(decimals = ${decimals}, coinType = ${sanitize(ftoken, 200)})`
+  console.log(isMax ? `Max: ${sendingLine}` : sendingLine)
+  if (isMax) {
+    // The amount is the balance, whatever the decimals are.
+    if (typeof config.confirm === 'function' && !(await config.confirm(`Max: ${sendingLine}`))) {
+      throw new Error('Cancelled, nothing was sent.')
+    }
+  } else {
+    // The number of base units comes from decimals that only the node vouches
+    // for, unless --decimals or the built in list agree with it. With -y
+    // nobody would see the line, so an unvouched token is refused; without -y
+    // the user is always asked, with the base units on screen.
+    if (trustedDecimals === null && (config.yes || typeof config.confirm !== 'function')) {
+      throw new Error(
+        `Refusing to send: the token decimals (${decimals}) come only from the node. ` +
+          `Pass --decimals ${decimals} (after checking them), or use the interactive confirmation; nothing was sent.`
+      )
+    }
+    if (!config.yes && typeof config.confirm === 'function') {
+      const why =
+        trustedDecimals === null
+          ? `The decimals (${decimals}) come from the node and are not a known value; pass --decimals ${decimals} once you have checked them.`
+          : `The decimals (${decimals}) agree with ${trustedDecimals === 'flag' ? '--decimals' : 'the built in token list'}.`
+      if (!(await config.confirm(`${sendingLine}\n${why}`))) {
+        throw new Error('Cancelled, nothing was sent.')
+      }
+    }
+  }
   const tx = new Transaction()
+  tx.setSender(owner)
   buildTokenTransfer(tx, {
     plan,
     amount: bigIntAmount,
     receiver,
     ftoken,
   })
-  const digest = await executeAndVerify(client, tx, signer)
+  // Build here, exactly as signAndExecuteTransaction would, check what the node
+  // resolved (gas, inputs, commands) and sign those very bytes.
+  const bytes = await tx.build({ client })
+  verifyTokenTransfer(tx.getData(), {
+    plan,
+    amount: bigIntAmount,
+    receiver,
+    owner,
+    ftoken,
+    normalizeStructTag,
+  })
+  const digest = await executeAndVerify(client, bytes, signer)
   const explorer = `https://suiscan.xyz/${network}/tx/${digest}`
   logReceipt('SUI', explorer)
 }
@@ -912,8 +1310,12 @@ module.exports = {
   planTokenFunding,
   buildTokenTransfer,
   planSuiFunding,
+  maxSuiAmount,
   buildSuiTransfer,
   verifySuiTransfer,
+  verifyTokenTransfer,
+  checkNodeDecimals,
+  KNOWN_TOKEN_DECIMALS,
   selectCoins,
   withGasHint,
   parseGasBudget,
