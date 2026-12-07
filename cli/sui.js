@@ -38,7 +38,15 @@ const sanitize = (value, maxLength = 64) => {
     .replace(/[\n\r\t]+/g, ' ')
     // eslint-disable-next-line no-control-regex
     .replace(/[\u0000-\u001f\u007f-\u009f]/g, '')
-    .replace(/[\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, '')
+    // Format characters (Cf: zero width, bidi marks and overrides, U+061C,
+    // interlinear annotation, BOM ...) and default ignorable code points
+    // (U+180E, variation selectors, fillers ...), by Unicode property rather
+    // than a hand kept list. A blacklist rather than a whitelist on purpose:
+    // symbols and node messages may hold CJK or other scripts. Cost: U+200D
+    // (ZWJ) and variation selectors go too, so a combined emoji shows as
+    // separate ones; display only. U+2028 / U+2029 (line / paragraph separator)
+    // are neither property, so they stay listed.
+    .replace(/[\p{Cf}\p{Default_Ignorable_Code_Point}\u2028\u2029]/gu, '')
   return text.length > maxLength ? `${text.slice(0, maxLength)}...` : text
 }
 
@@ -424,9 +432,14 @@ const buildSuiTransfer = (tx, { plan, amount, receiver }) => {
 // The fee charged never exceeds the budget, so MAX_SUI_GAS_BUDGET (0.1 SUI)
 // bounds the loss: a plain transfer needs about 0.003 SUI and even hundreds of
 // merged Coin objects stay far below it.
-// MAX_SUI_GAS_PRICE is 100x today's reference gas price (1000 MIST); the
-// protocol's own cap (50 SUI per unit) is far too loose to help.
-const MAX_SUI_GAS_PRICE = 100000n
+// MAX_SUI_GAS_PRICE is 10x today's reference gas price (1000 MIST); the
+// protocol's own cap (50 SUI per unit) is far too loose to help. It is the
+// real defence: the reference price below is only what the same node says,
+// so a hostile node can fake it, but it cannot talk its way past this local
+// constant. The ceiling is meant to leave room for the price to rise (and
+// for MAX_ALLOWANCE_PRICE, 3x today's price, to stay under it) without
+// letting a node multiply the fee by a large factor.
+const MAX_SUI_GAS_PRICE = 10000n
 const MAX_SUI_GAS_BUDGET = 100000000n
 // When the node pays gas with SUI Coin objects it puts every one of them (at
 // most 256, plus one address balance reservation, version 0) into the payment,
@@ -436,7 +449,7 @@ const MAX_SUI_GAS_BUDGET = 100000000n
 // (never above MAX_ALLOWANCE_PRICE, 3x today's reference price: covers a
 // reference price up to about 5000).
 const GAS_UNITS_PER_EXTRA_COIN = 1000n
-const MAX_ALLOWANCE_PRICE = 3000n
+const MAX_ALLOWANCE_PRICE = 3000n // < MAX_SUI_GAS_PRICE: the allowance never outgrows the price cap
 const MAX_GAS_COINS = 256
 const isReservationRef = ref => String(ref?.version) === '0'
 const countGasCoins = payment => payment.filter(ref => !isReservationRef(ref)).length
@@ -674,7 +687,10 @@ const verifyPlannedTransfer = (data, opts) => {
     fail(`a planned Coin object is not a Coin<${label === 'SUI' ? 'SUI' : 'token'}>`)
   }
   if (!topUp) {
-    // T3: the chain-side type check on the primary Coin comes first.
+    // T3: the chain-side type check on the primary Coin comes first. Locally
+    // the Coin's type, version and digest are only what the node says, so this
+    // protection rests on `coin::value<T>` aborting on chain for a Coin that is
+    // not a Coin<T> (the loss is then only gas); it is not verified here.
     const check = cmds[0]
     if (
       !isFrameworkCall(check, 'value', isTypeTag) ||
@@ -760,7 +776,7 @@ const verifyTokenTransfer = (data, { ftoken, normalizeStructTag, ...opts }) => {
  * depend on the amounts. Returns `{ budget, price }`, or null when the address
  * balance cannot pay it. A budget or price above the hard caps is refused.
  */
-const probeAddressBalanceGas = async (client, Transaction, sender, receiver) => {
+const probeAddressBalanceGas = async (client, Transaction, sender, receiver, maxPrice = MAX_SUI_GAS_PRICE) => {
   const probe = new Transaction()
   probe.setSender(sender)
   buildSuiTransfer(probe, {
@@ -778,7 +794,7 @@ const probeAddressBalanceGas = async (client, Transaction, sender, receiver) => 
   const budget = BigInt(gasData.budget || 0)
   const price = BigInt(gasData.price || 0)
   if (gasData.payment?.length !== 0 || budget <= 0n) return null
-  if (budget > MAX_SUI_GAS_BUDGET || price <= 0n || price > MAX_SUI_GAS_PRICE) {
+  if (budget > MAX_SUI_GAS_BUDGET || price <= 0n || price > maxPrice) {
     throw new Error(
       `The node asks for an implausible gas budget (${budget} MIST) or price ` +
         `(${price} MIST); nothing was sent. Check the RPC node.`
@@ -790,11 +806,34 @@ const probeAddressBalanceGas = async (client, Transaction, sender, receiver) => 
 const MAX_GAS_ATTEMPTS = 3
 
 /**
+ * The gas price a transfer may use: twice the node's reference gas price (the
+ * price may double should the epoch change while the transfer is built), never
+ * above MAX_SUI_GAS_PRICE. The reference price comes from the same node, so it
+ * can only tighten the limit, never loosen it: when it cannot be read, or is
+ * not plausible (<= 0 or above the hard cap), the hard cap alone applies.
+ * Falling back rather than refusing keeps nodes that do not expose it usable;
+ * the loss is bounded by the hard cap either way.
+ */
+const readMaxGasPrice = async client => {
+  try {
+    const res = await client.core.getReferenceGasPrice()
+    const reference = BigInt(res.referenceGasPrice)
+    if (reference > 0n && reference <= MAX_SUI_GAS_PRICE) {
+      const doubled = reference * 2n
+      return doubled < MAX_SUI_GAS_PRICE ? doubled : MAX_SUI_GAS_PRICE
+    }
+  } catch (e) {
+    // fall through to the hard cap
+  }
+  return MAX_SUI_GAS_PRICE
+}
+
+/**
  * Refuse to sign a gas coin transfer whose budget or price a node inflated:
  * the budget may exceed MAX_SUI_GAS_BUDGET only by the (small) loading cost of
  * the gas payment objects that were actually chosen.
  */
-const checkGasCoinBudget = (data, owner) => {
+const checkGasCoinBudget = (data, owner, maxPrice = MAX_SUI_GAS_PRICE) => {
   const { gasData } = data
   if (!data.sender || data.sender !== owner || gasData.owner !== data.sender) {
     throw new Error(
@@ -812,12 +851,50 @@ const checkGasCoinBudget = (data, owner) => {
         `(${budget} MIST, at most ${max} expected for ${objects} gas Coin object(s)); nothing was sent.`
     )
   }
-  if (price <= 0n || price > MAX_SUI_GAS_PRICE) {
+  if (price <= 0n || price > MAX_SUI_GAS_PRICE || price > maxPrice) {
     throw new Error(
       'Refusing to sign the SUI transfer: the node asks for an implausible gas price ' +
-        `(${price} MIST, at most ${MAX_SUI_GAS_PRICE}); nothing was sent.`
+        `(${price} MIST, at most ${maxPrice}); nothing was sent.`
     )
   }
+}
+
+/**
+ * Re-check a gas coin transfer before it is signed: gas (checkGasCoinBudget),
+ * then the commands and inputs, exactly and nothing else:
+ *     SplitCoins(GasCoin, [amount]) ; TransferObjects([split result], receiver)
+ * with two Pure inputs, the amount and the receiver, both used. verifyPlanned
+ * Transfer cannot be reused: it refuses the gas coin by design.
+ */
+const verifyGasCoinTransfer = (data, { owner, amount, receiver, maxPrice }) => {
+  checkGasCoinBudget(data, owner, maxPrice)
+  const fail = why => {
+    throw new Error(`Refusing to sign the SUI transfer: ${why}; nothing was sent.`)
+  }
+  const cmds = data.commands
+  if (!Array.isArray(cmds) || cmds.length !== 2) fail('unexpected commands')
+  const [split, send] = cmds
+  if (
+    split?.$kind !== 'SplitCoins' ||
+    split.SplitCoins.coin?.$kind !== 'GasCoin' ||
+    split.SplitCoins.amounts.length !== 1 ||
+    pureU64(data, split.SplitCoins.amounts[0]) !== amount
+  ) {
+    fail('the split of the gas coin does not match the amount')
+  }
+  if (
+    send?.$kind !== 'TransferObjects' ||
+    send.TransferObjects.objects.length !== 1 ||
+    argKey(data, send.TransferObjects.objects[0]) !== 'result:0,0' ||
+    pureAddress(data, send.TransferObjects.address) !== receiver.toLowerCase()
+  ) {
+    fail('unexpected transfer (object or receiver)')
+  }
+  if (data.inputs.length !== 2 || data.inputs.some(i => i.$kind !== 'Pure')) {
+    fail('unexpected inputs')
+  }
+  const used = referencedInputs(cmds)
+  if (data.inputs.some((_, n) => !used.has(n))) fail('an input is not used by any command')
 }
 
 const transfer = async config => {
@@ -864,6 +941,7 @@ const transfer = async config => {
   // address balance, via a reservation) and merges them into the address
   // balance (or, with no address balance, into one Coin).
   const viaGasCoin = async () => {
+    const maxPrice = await readMaxGasPrice(client)
     const buildWith = async value => {
       const tx = new Transaction()
       const [coin] = tx.splitCoins(tx.gas, [tx.pure.u64(value)])
@@ -878,7 +956,7 @@ const transfer = async config => {
         throw withGasHint(err, funds)
       }
       const data = tx.getData()
-      checkGasCoinBudget(data, owner)
+      verifyGasCoinTransfer(data, { owner, amount: value, receiver, maxPrice })
       return { bytes: built, budget: BigInt(data.gasData.budget) }
     }
     let bytes
@@ -943,7 +1021,8 @@ const transfer = async config => {
       'The node listed a Coin object that is not a Coin<SUI>; nothing was sent. Check the RPC node.'
     )
   }
-  const probed = await probeAddressBalanceGas(client, Transaction, owner, receiver)
+  const priceCap = await readMaxGasPrice(client)
+  const probed = await probeAddressBalanceGas(client, Transaction, owner, receiver, priceCap)
   if (probed === null) {
     console.log(
       'The address balance cannot pay the gas budget; paying gas with the gas coin ' +
@@ -953,8 +1032,9 @@ const transfer = async config => {
   }
   let gasBudget = probed.budget
   // The price may at most double should the epoch change between the probe
-  // and the transfer; MAX_SUI_GAS_PRICE caps it in any case.
-  const maxPrice = probed.price * 2n
+  // and the transfer; the reference price based cap (and so MAX_SUI_GAS_PRICE)
+  // holds in any case.
+  const maxPrice = probed.price * 2n < priceCap ? probed.price * 2n : priceCap
 
   for (let attempt = 1; attempt <= MAX_GAS_ATTEMPTS; attempt += 1) {
     if (gasBudget >= funds.addressBalance) {
@@ -1245,8 +1325,10 @@ const ftTransfer = async config => {
   })
   // Build here, exactly as signAndExecuteTransaction would, check what the node
   // resolved (gas, inputs, commands) and sign those very bytes.
+  const maxPrice = await readMaxGasPrice(client)
   const bytes = await tx.build({ client })
   verifyTokenTransfer(tx.getData(), {
+    maxPrice,
     plan,
     amount: bigIntAmount,
     receiver,
@@ -1313,6 +1395,9 @@ module.exports = {
   maxSuiAmount,
   buildSuiTransfer,
   verifySuiTransfer,
+  verifyGasCoinTransfer,
+  readMaxGasPrice,
+  MAX_SUI_GAS_PRICE,
   verifyTokenTransfer,
   checkNodeDecimals,
   KNOWN_TOKEN_DECIMALS,

@@ -19,6 +19,9 @@ import {
   maxSuiAmount,
   buildSuiTransfer,
   verifySuiTransfer,
+  verifyGasCoinTransfer,
+  readMaxGasPrice,
+  MAX_SUI_GAS_PRICE,
   selectCoins,
   withGasHint,
   parseGasBudget,
@@ -347,11 +350,18 @@ const fakeClient = ({
   symbol = 'USDT',
   execute,
   node,
+  referencePrice,
 }) => {
   const executed = []
   return {
     executed,
-    core: { resolveTransactionPlugin: fakeNode(node ?? { ab: 1000000000000n }) },
+    core: {
+      resolveTransactionPlugin: fakeNode(node ?? { ab: 1000000000000n }),
+      // absent unless a test says what the node reports as reference price
+      ...(referencePrice === undefined
+        ? {}
+        : { getReferenceGasPrice: jest.fn(async () => ({ referenceGasPrice: referencePrice })) }),
+    },
     getBalance: jest.fn(async () => ({ balance })),
     listCoins: jest.fn(async () => ({
       objects: coins,
@@ -1977,11 +1987,11 @@ describe('review fixes: gas Coin allowance, T3 type check, always confirm', () =
       expect(bad.signAndExecuteTransaction).not.toHaveBeenCalled()
     })
     test('the allowance is computed with at most 3000 per unit, whatever the (capped) price is', async () => {
-      // price 50000 is under the price cap, but the allowance uses 3000: 2 extra Coins = 2 x 1000 x 3000
+      // price 9000 is under the price cap, but the allowance uses 3000: 2 extra Coins = 2 x 1000 x 3000
       const limit = 100000000n + 2n * 1000n * 3000n
-      const ok = gasCoinClient({ gasCoins: 3, price: '50000', gasCoinBudget: limit })
+      const ok = gasCoinClient({ gasCoins: 3, price: '9000', gasCoinBudget: limit })
       await suiRun(ok)
-      const bad = gasCoinClient({ gasCoins: 3, price: '50000', gasCoinBudget: limit + 1n })
+      const bad = gasCoinClient({ gasCoins: 3, price: '9000', gasCoinBudget: limit + 1n })
       await expect(suiRun(bad)).rejects.toThrow(/implausible gas budget/)
       expect(bad.signAndExecuteTransaction).not.toHaveBeenCalled()
     })
@@ -2117,6 +2127,209 @@ describe('review fixes: gas Coin allowance, T3 type check, always confirm', () =
       const client = fakeClient({ balance: bal(5000000, 5000000, 0), coins: [coin(1, 5000000, coinType)] })
       await expect(ftTransfer({ amount: '1', receiver: RECEIVER, network: 'testnet', privateKey: KEY, ftoken: mainnetUsdc, client, yes: true }))
         .rejects.toThrow('Refusing to send')
+    })
+  })
+})
+
+describe('second audit: X1-001 gas price cap, X1-005, X1-006, M-001', () => {
+  let log
+  beforeEach(() => {
+    log = jest.spyOn(console, 'log').mockImplementation(() => undefined)
+  })
+  afterEach(() => log.mockRestore())
+  const OWNER = `0x${'cd'.repeat(32)}`
+  const OTHER = `0x${'ef'.repeat(32)}`
+  const suiRun = (client, amount = '1') =>
+    transfer({ amount, receiver: RECEIVER, network: 'testnet', privateKey: KEY, client })
+  const tokRun = (client, amount = '0.4') =>
+    ftTransfer({ amount, receiver: RECEIVER, network: 'testnet', privateKey: KEY, ftoken: USDT, client })
+  // the three paths: SUI from the address balance, SUI via the gas coin, a token
+  const paths = {
+    'SUI address balance': (node, referencePrice = '1000') => {
+      const client = fakeClient({
+        balance: bal(3000000000, 1000000000, 2000000000),
+        coins: [coin(1, 1000000000)],
+        node: { ab: 2000000000n, ...node },
+        referencePrice: referencePrice === null ? undefined : referencePrice,
+      })
+      return { client, run: () => suiRun(client) }
+    },
+    'SUI gas coin': (node, referencePrice = '1000') => {
+      const client = fakeClient({
+        balance: bal(3000000000, 3000000000, 0),
+        coins: [coin(1, 3000000000)],
+        node: { ab: 0n, ...node },
+        referencePrice: referencePrice === null ? undefined : referencePrice,
+      })
+      return { client, run: () => suiRun(client) }
+    },
+    token: (node, referencePrice = '1000') => {
+      const client = fakeClient({
+        balance: bal(1000000, 0, 1000000),
+        node: { ab: 1000000000000n, ...node },
+        referencePrice: referencePrice === null ? undefined : referencePrice,
+      })
+      return { client, run: () => tokRun(client) }
+    },
+  }
+
+  test('the hard cap is 10x today\'s reference price and above the allowance price', () => {
+    expect(MAX_SUI_GAS_PRICE).toBe(10000n)
+  })
+
+  describe('readMaxGasPrice', () => {
+    const readFrom = referenceGasPrice => readMaxGasPrice({ core: { getReferenceGasPrice: async () => ({ referenceGasPrice }) } })
+    test('twice the reference price, never above the hard cap', async () => {
+      expect(await readFrom('1000')).toBe(2000n)
+      expect(await readFrom('5000')).toBe(10000n)
+      expect(await readFrom('10000')).toBe(10000n)
+    })
+    test('unreadable or implausible reference prices fall back to the hard cap', async () => {
+      expect(await readMaxGasPrice({})).toBe(10000n)
+      expect(await readMaxGasPrice({ core: { getReferenceGasPrice: async () => { throw new Error('down') } } })).toBe(10000n)
+      expect(await readFrom('0')).toBe(10000n)
+      expect(await readFrom('-5')).toBe(10000n)
+      expect(await readFrom('100000')).toBe(10000n)
+      expect(await readFrom('abc')).toBe(10000n)
+    })
+  })
+
+  describe.each(Object.keys(paths))('%s path', name => {
+    test('a hostile node with price 100000 is refused before signing', async () => {
+      const { client, run } = paths[name]({ price: '100000' }, '100000')
+      await expect(run()).rejects.toThrow(/price/)
+      expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
+    })
+    test('a node that lies about the reference price is still stopped by the hard cap', async () => {
+      const { client, run } = paths[name]({ price: '100000' }, '60000')
+      await expect(run()).rejects.toThrow(/price/)
+      expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
+    })
+    test('a price above twice the reference price is refused', async () => {
+      const { client, run } = paths[name]({ price: '2001' }, '1000')
+      await expect(run()).rejects.toThrow(/price/)
+      expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
+    })
+    test('a price within twice the reference price passes', async () => {
+      for (const price of ['1000', '2000']) {
+        const { client, run } = paths[name]({ price }, '1000')
+        // eslint-disable-next-line no-await-in-loop
+        await run()
+        expect(client.signAndExecuteTransaction).toHaveBeenCalledTimes(1)
+      }
+    })
+    test('without a readable reference price the hard cap alone applies', async () => {
+      const ok = paths[name]({ price: '10000' }, null)
+      expect(ok.client.core.getReferenceGasPrice).toBeUndefined()
+      await ok.run()
+      expect(ok.client.signAndExecuteTransaction).toHaveBeenCalledTimes(1)
+      const bad = paths[name]({ price: '10001' }, null)
+      await expect(bad.run()).rejects.toThrow(/price/)
+      expect(bad.client.signAndExecuteTransaction).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('X1-005: more invisible characters are stripped', () => {
+    test.each(['\u061c', '\u180e', '\ufff9', '\ufffa', '\ufffb'])('U+%s is removed', ch => {
+      expect(sanitize(`US${ch}DT`)).toBe('USDT')
+    })
+    test('CJK, Arabic, Cyrillic and ordinary symbols are kept', () => {
+      expect(sanitize('稳定币 USDT-测试 ₮ ü')).toBe('稳定币 USDT-测试 ₮ ü')
+      expect(sanitize('مرحبا')).toBe('مرحبا')
+      expect(sanitize('Монгол')).toBe('Монгол')
+      expect(sanitize('👍🏽')).toBe('👍🏽')
+    })
+    test('no format or default ignorable character survives (whole Unicode range)', () => {
+      const left = []
+      for (let cp = 0; cp <= 0x10ffff; cp += 1) {
+        if (cp < 0xd800 || cp > 0xdfff) {
+          const ch = String.fromCodePoint(cp)
+          if (/[\p{Cf}\p{Default_Ignorable_Code_Point}\u2028\u2029]/u.test(ch) && sanitize(`A${ch}B`) !== 'AB') {
+            left.push(cp.toString(16))
+          }
+        }
+      }
+      expect(left).toEqual([])
+    })
+    test('a ZWJ emoji degrades to separate emoji (accepted, display only)', () => {
+      expect(sanitize('👨\u200d👩')).toBe('👨👩')
+    })
+  })
+
+  describe('X1-006: T3 relies on coin::value<T> aborting on chain', () => {
+    test('a mislabeled Coin is first touched by coin::value<T> on the primary Coin', async () => {
+      const { Transaction } = await loadSdk()
+      const tcoins = [tcoin(1, 400), tcoin(2, 300)]
+      const plan = planTokenFunding({ amount: 500n, addressBalance: 0n, coins: tcoins })
+      expect(plan.kind).toBe('T3')
+      const tx = new Transaction()
+      tx.setSender(OWNER)
+      buildTokenTransfer(tx, { plan, amount: 500n, receiver: RECEIVER, ftoken: USDT })
+      const data = tx.getData()
+      const first = data.commands[0]
+      expect(first.$kind).toBe('MoveCall')
+      expect(first.MoveCall.module).toBe('coin')
+      expect(first.MoveCall.function).toBe('value')
+      expect(first.MoveCall.typeArguments).toEqual([USDT])
+      expect(first.MoveCall.arguments).toHaveLength(1)
+      const input = data.inputs[first.MoveCall.arguments[0].Input]
+      expect(input.Object.ImmOrOwnedObject.objectId).toBe(plan.coins[0].objectId)
+      // and nothing runs before it
+      expect(data.commands.findIndex(c => c.$kind !== 'MoveCall')).toBeGreaterThan(0)
+    })
+  })
+
+  describe('M-001: the gas coin path checks commands and inputs before signing', () => {
+    const AMOUNT = 1000000n
+    const builtGas = async () => {
+      const { Transaction } = await loadSdk()
+      const tx = new Transaction()
+      tx.setSender(OWNER)
+      const [c] = tx.splitCoins(tx.gas, [tx.pure.u64(AMOUNT)])
+      tx.transferObjects([c], RECEIVER)
+      const data = JSON.parse(JSON.stringify(tx.getData()))
+      data.gasData = { payment: [{ objectId: `0x${'aa'.repeat(32)}`, version: '1', digest: 'x' }], budget: '3000000', price: '1000', owner: OWNER }
+      return data
+    }
+    const o = { owner: OWNER, amount: AMOUNT, receiver: RECEIVER, maxPrice: 2000n }
+    test('the expected shape passes', async () => {
+      const data = await builtGas()
+      expect(() => verifyGasCoinTransfer(data, o)).not.toThrow()
+    })
+    const cases = [
+      ['another receiver', d => { d.inputs[d.commands[1].TransferObjects.address.Input] = { $kind: 'Pure', Pure: { bytes: Buffer.from(OTHER.slice(2), 'hex').toString('base64') } } }, 'receiver'],
+      ['a different split amount', d => { d.inputs[d.commands[0].SplitCoins.amounts[0].Input].Pure.bytes = Buffer.from([2, 0, 0, 0, 0, 0, 0, 0]).toString('base64') }, 'amount'],
+      ['two split amounts', d => { d.commands[0].SplitCoins.amounts.push(d.commands[0].SplitCoins.amounts[0]) }, 'amount'],
+      ['a split of an object instead of the gas coin', d => { d.commands[0].SplitCoins.coin = { $kind: 'Input', Input: 0 } }, 'gas coin'],
+      ['an extra command', d => { d.commands.push(JSON.parse(JSON.stringify(d.commands[1]))) }, 'commands'],
+      ['a missing transfer', d => { d.commands.pop() }, 'commands'],
+      ['a transfer of the gas coin itself', d => { d.commands[1].TransferObjects.objects = [{ $kind: 'GasCoin', GasCoin: true }] }, 'transfer'],
+      ['two objects in the transfer', d => { d.commands[1].TransferObjects.objects.push(d.commands[1].TransferObjects.objects[0]) }, 'transfer'],
+      ['an extra Pure input', d => { d.inputs.push({ $kind: 'Pure', Pure: { bytes: Buffer.alloc(8).toString('base64') } }) }, 'inputs'],
+      ['an object input', d => { d.inputs.push({ $kind: 'Object', Object: { $kind: 'ImmOrOwnedObject', ImmOrOwnedObject: { objectId: coin(9, 1).objectId, version: '1', digest: 'x' } } }) }, 'inputs'],
+      ['another sender', d => { d.sender = OTHER; d.gasData.owner = OTHER }, 'sender'],
+      ['another gas owner', d => { d.gasData.owner = OTHER }, 'gas owner'],
+      ['a price above the cap', d => { d.gasData.price = '2001' }, 'gas price'],
+    ]
+    test.each(cases)('refuses %s', async (_n, mutate, message) => {
+      const data = await builtGas()
+      mutate(data)
+      expect(() => verifyGasCoinTransfer(data, o)).toThrow(message)
+    })
+    test('a node that rewrites the commands is refused before signing (end to end)', async () => {
+      const client = fakeClient({
+        balance: bal(3000000000, 3000000000, 0),
+        coins: [coin(1, 3000000000)],
+        node: {
+          ab: 0n,
+          tamper: d => {
+            d.inputs[d.commands[1].TransferObjects.address.Input] = { $kind: 'Pure', Pure: { bytes: Buffer.from(OTHER.slice(2), 'hex').toString('base64') } }
+          },
+        },
+      })
+      // tamper only fires when no withdrawal input exists, i.e. on this path
+      await expect(suiRun(client)).rejects.toThrow(/receiver/)
+      expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
     })
   })
 })
