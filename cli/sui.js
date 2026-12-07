@@ -336,6 +336,301 @@ const isNativeCoinType = (coinType, normalizeStructTag) => {
   }
 }
 
+/**
+ * Decide how a native SUI transfer is funded when the address balance can
+ * pay the gas budget `gasBudget` (the node pays gas from the address balance
+ * only while `addressBalance - withdrawn >= gasBudget`).
+ *   N1  address balance covers amount + gas: redeem `amount`, no Coin touched
+ *   N2  address balance covers gas only: redeem `addressBalance - gasBudget`
+ *       (always > 0) and top up with Coin objects; what is left stays in Coin.
+ *       The redeemed Coin<SUI> is merged into every picked Coin, so the chain
+ *       itself rejects a picked Coin that is not SUI.
+ * An address balance that only just pays gas (nothing left to redeem) is
+ * refused: the caller then uses the gas coin path.
+ * `coins` must be sorted by balance, largest first.
+ */
+const planSuiFunding = ({ amount, addressBalance, coins, gasBudget }) => {
+  if (addressBalance <= gasBudget) {
+    throw new Error('Address balance cannot pay the gas budget')
+  }
+  if (addressBalance - gasBudget >= amount) {
+    return { kind: 'N1', withdraw: amount, coins: [], remainder: 0n }
+  }
+  const withdraw = addressBalance - gasBudget
+  const coinSum = coins.reduce((sum, coin) => sum + BigInt(coin.balance), 0n)
+  if (withdraw + coinSum < amount) {
+    const total = addressBalance + coinSum
+    const max = total > gasBudget ? total - gasBudget : 0n
+    throw new Error(
+      `Insufficient SUI: need ${formatUnits(amount, SUI_DECIMALS)} + gas ` +
+        `(budget ${formatUnits(gasBudget, SUI_DECIMALS)}), have ` +
+        `${formatUnits(total, SUI_DECIMALS)} (coin objects ${formatUnits(coinSum, SUI_DECIMALS)} + ` +
+        `address balance ${formatUnits(addressBalance, SUI_DECIMALS)}). ${
+          max > 0n
+            ? `Send at most ${formatUnits(max, SUI_DECIMALS)} SUI.`
+            : 'Nothing can be sent after gas.'}`
+    )
+  }
+  const picked = selectCoins(coins, amount, withdraw)
+  const remainder =
+    picked.reduce((sum, coin) => sum + BigInt(coin.balance), withdraw) - amount
+  return { kind: 'N2', withdraw, coins: picked, remainder }
+}
+
+/** Add the commands of a planned N1 / N2 SUI transfer. Never uses `tx.gas`. */
+const buildSuiTransfer = (tx, { plan, amount, receiver }) => {
+  if (plan.withdraw <= 0n) {
+    throw new Error('A SUI transfer from the address balance must redeem from it')
+  }
+  buildTokenTransfer(tx, {
+    plan: { ...plan, kind: plan.kind === 'N1' ? 'T1' : 'T2' },
+    amount,
+    receiver,
+    ftoken: SUI_COIN_TYPE,
+  })
+}
+
+// Upper bounds for the gas of an address balance funded SUI transfer, applied
+// before signing so that a hostile node (`-r`) cannot make the transfer burn
+// the address balance as fees. The fee charged never exceeds the budget, so
+// MAX_SUI_GAS_BUDGET (0.1 SUI) bounds the loss: a plain transfer needs about
+// 0.003 SUI and even hundreds of merged Coin objects stay far below it.
+// MAX_SUI_GAS_PRICE is 100x today's reference gas price (1000 MIST); the
+// protocol's own cap (50 SUI per unit) is far too loose to help.
+const MAX_SUI_GAS_PRICE = 100000n
+const MAX_SUI_GAS_BUDGET = 100000000n
+
+const isSuiTypeTag = type => /^0x0*2::sui::SUI$/.test(String(type))
+const isSuiCoinType = type =>
+  /^0x0*2::coin::Coin<0x0*2::sui::SUI>$/.test(String(type))
+const isFrameworkCall = (command, fn) =>
+  command?.$kind === 'MoveCall' &&
+  /^0x0*2$/.test(String(command.MoveCall.package)) &&
+  command.MoveCall.module === 'coin' &&
+  command.MoveCall.function === fn &&
+  command.MoveCall.typeArguments.length === 1 &&
+  isSuiTypeTag(command.MoveCall.typeArguments[0])
+
+/** A short key for a PTB argument: an owned object input by id, or a result. */
+const argKey = (data, arg) => {
+  if (arg?.$kind === 'Input') {
+    const input = data.inputs[arg.Input]
+    if (input?.Object?.ImmOrOwnedObject) {
+      return `object:${input.Object.ImmOrOwnedObject.objectId}`
+    }
+    return `input:${arg.Input}`
+  }
+  if (arg?.$kind === 'NestedResult') return `result:${arg.NestedResult.join(',')}`
+  return `other:${arg?.$kind}`
+}
+
+const pureU64 = (data, arg) => {
+  const input = arg?.$kind === 'Input' ? data.inputs[arg.Input] : null
+  if (!input?.Pure) return null
+  const bytes = Buffer.from(input.Pure.bytes, 'base64')
+  return bytes.length === 8 ? bytes.readBigUInt64LE(0) : null
+}
+
+const pureAddress = (data, arg) => {
+  const input = arg?.$kind === 'Input' ? data.inputs[arg.Input] : null
+  if (!input?.Pure) return null
+  const bytes = Buffer.from(input.Pure.bytes, 'base64')
+  return bytes.length === 32 ? `0x${bytes.toString('hex')}` : null
+}
+
+/**
+ * Re-check a resolved N1 / N2 transaction before it is signed.
+ * - gas: paid from the sender's address balance only (no payment objects, no
+ *   gas coin), budget <= `maxBudget` and <= MAX_SUI_GAS_BUDGET, price <=
+ *   `maxPrice` and <= MAX_SUI_GAS_PRICE;
+ * - funds: the only address balance withdrawal is the planned SUI one, from
+ *   the sender; the only object inputs are the planned Coin objects;
+ * - commands, exactly and nothing else:
+ *     N1  redeem_funds<SUI>(withdrawal) ; TransferObjects([redeemed], receiver)
+ *     N2  [redeem_funds<SUI>(withdrawal)] ; MergeCoins(primary, planned sources)*
+ *         ; SplitCoins(primary, [amount]) ; TransferObjects([split result], receiver)
+ *         ; [destroy_zero<SUI>(primary) when nothing is left]
+ */
+const verifySuiTransfer = (
+  data,
+  { plan, amount, receiver, owner, maxBudget, maxPrice }
+) => {
+  const fail = why => {
+    throw new Error(`Refusing to sign the SUI transfer: ${why}`)
+  }
+  const { gasData } = data
+  if (!Array.isArray(gasData.payment) || gasData.payment.length !== 0) {
+    fail('the node chose Coin objects to pay gas')
+  }
+  if (JSON.stringify(data.commands).includes('GasCoin')) {
+    fail('the transaction uses the gas coin')
+  }
+  if (owner !== undefined) {
+    if (data.sender !== owner || (gasData.owner != null && gasData.owner !== owner)) {
+      fail('unexpected sender or gas owner')
+    }
+  }
+  const budget = BigInt(gasData.budget ?? 0)
+  const price = BigInt(gasData.price ?? 0)
+  if (budget <= 0n || budget > MAX_SUI_GAS_BUDGET || (maxBudget !== undefined && budget > maxBudget)) {
+    fail(`unexpected gas budget ${budget} MIST`)
+  }
+  if (price <= 0n || price > MAX_SUI_GAS_PRICE || (maxPrice !== undefined && price > maxPrice)) {
+    fail(`unexpected gas price ${price} MIST`)
+  }
+
+  // Inputs: the planned withdrawal and the planned Coin objects only.
+  const withdrawals = data.inputs.filter(i => i.$kind === 'FundsWithdrawal')
+  const withdrawn = withdrawals.map(i =>
+    BigInt(i.FundsWithdrawal.reservation.MaxAmountU64)
+  )
+  const expected = plan.withdraw > 0n ? [plan.withdraw] : []
+  if (withdrawn.join() !== expected.join()) {
+    fail(`unexpected address balance withdrawal ${withdrawn.join() || 0}`)
+  }
+  if (
+    withdrawals.some(
+      i =>
+        !isSuiTypeTag(i.FundsWithdrawal.typeArg?.Balance) ||
+        i.FundsWithdrawal.withdrawFrom?.$kind !== 'Sender'
+    )
+  ) {
+    fail('the withdrawal is not SUI from the sender')
+  }
+  const plannedIds = plan.coins.map(coin => coin.objectId)
+  const objectIds = data.inputs
+    .filter(i => i.$kind === 'Object')
+    .map(i => i.Object.ImmOrOwnedObject?.objectId)
+  if ([...objectIds].sort().join() !== [...plannedIds].sort().join()) {
+    fail('unexpected object inputs')
+  }
+
+  const cmds = data.commands
+  let i = 0
+  const isRedeem = command =>
+    isFrameworkCall(command, 'redeem_funds') &&
+    command.MoveCall.arguments.length === 1 &&
+    command.MoveCall.arguments[0].$kind === 'Input' &&
+    data.inputs[command.MoveCall.arguments[0].Input]?.$kind === 'FundsWithdrawal'
+  const checkTransfer = (command, objectKey) => {
+    if (
+      command?.$kind !== 'TransferObjects' ||
+      command.TransferObjects.objects.length !== 1 ||
+      argKey(data, command.TransferObjects.objects[0]) !== objectKey ||
+      pureAddress(data, command.TransferObjects.address) !== receiver.toLowerCase()
+    ) {
+      fail('unexpected transfer (object or receiver)')
+    }
+  }
+
+  if (plan.kind === 'N1') {
+    if (plan.withdraw !== amount || cmds.length !== 2 || !isRedeem(cmds[0])) {
+      fail('unexpected N1 commands')
+    }
+    checkTransfer(cmds[1], 'result:0,0')
+    return
+  }
+
+  // The redeemed Coin<SUI> is merged into the primary Coin, which makes the
+  // chain reject any planned Coin that is not SUI; without it nothing would.
+  if (plan.withdraw <= 0n || !isRedeem(cmds[0])) {
+    fail('unexpected N2 commands: an address balance redeem is required')
+  }
+  if (plan.coins.length === 0 || plan.coins.some(coin => !isSuiCoinType(coin.type))) {
+    fail('a planned Coin object is not a Coin<SUI>')
+  }
+  const expectedSources = plannedIds.slice(1).map(id => `object:${id}`)
+  expectedSources.push('result:0,0')
+  i = 1
+  const primary = `object:${plannedIds[0]}`
+  const sources = []
+  while (cmds[i]?.$kind === 'MergeCoins') {
+    if (argKey(data, cmds[i].MergeCoins.destination) !== primary) {
+      fail('unexpected merge destination')
+    }
+    sources.push(...cmds[i].MergeCoins.sources.map(arg => argKey(data, arg)))
+    i += 1
+  }
+  if (sources.join() !== expectedSources.join()) fail('unexpected merge sources')
+  const split = cmds[i]
+  if (
+    split?.$kind !== 'SplitCoins' ||
+    argKey(data, split.SplitCoins.coin) !== primary ||
+    split.SplitCoins.amounts.length !== 1 ||
+    pureU64(data, split.SplitCoins.amounts[0]) !== amount
+  ) {
+    fail('the split amount does not match')
+  }
+  checkTransfer(cmds[i + 1], `result:${i},0`)
+  i += 2
+  if (plan.remainder === 0n) {
+    const destroy = cmds[i]
+    if (
+      !isFrameworkCall(destroy, 'destroy_zero') ||
+      destroy.MoveCall.arguments.length !== 1 ||
+      argKey(data, destroy.MoveCall.arguments[0]) !== primary
+    ) {
+      fail('destroy_zero expected for the emptied Coin')
+    }
+    i += 1
+  }
+  if (i !== cmds.length) fail('unexpected extra commands')
+}
+
+/**
+ * Ask the node for the gas budget of an address balance funded SUI transfer
+ * by resolving a 1 MIST redeem + transfer (never signed). The budget does not
+ * depend on the amounts. Returns `{ budget, price }`, or null when the address
+ * balance cannot pay it. A budget or price above the hard caps is refused.
+ */
+const probeAddressBalanceGas = async (client, Transaction, sender, receiver) => {
+  const probe = new Transaction()
+  probe.setSender(sender)
+  buildSuiTransfer(probe, {
+    plan: { kind: 'N1', withdraw: 1n, coins: [], remainder: 0n },
+    amount: 1n,
+    receiver,
+  })
+  try {
+    await probe.build({ client })
+  } catch (err) {
+    if (/gas|insufficient/i.test(err?.message || '')) return null
+    throw err
+  }
+  const { gasData } = probe.getData()
+  const budget = BigInt(gasData.budget || 0)
+  const price = BigInt(gasData.price || 0)
+  if (gasData.payment?.length !== 0 || budget <= 0n) return null
+  if (budget > MAX_SUI_GAS_BUDGET || price <= 0n || price > MAX_SUI_GAS_PRICE) {
+    throw new Error(
+      `The node asks for an implausible gas budget (${budget} MIST) or price ` +
+        `(${price} MIST); nothing was sent. Check the RPC node.`
+    )
+  }
+  return { budget, price }
+}
+
+const MAX_GAS_ATTEMPTS = 3
+
+// Each gas payment object adds its loading cost to the budget (about
+// 0.0006 SUI at today's price, 256 objects at most), so the gas coin path
+// allows that on top of MAX_SUI_GAS_BUDGET: a wallet of many small Coin
+// objects must still be able to send.
+const GAS_COIN_LOADING_ALLOWANCE = 600000n
+
+/** Refuse to sign a gas coin transfer whose budget a node inflated. */
+const checkGasCoinBudget = gasData => {
+  const budget = BigInt(gasData.budget ?? 0)
+  const objects = BigInt(gasData.payment?.length ?? 0)
+  const max = MAX_SUI_GAS_BUDGET + objects * GAS_COIN_LOADING_ALLOWANCE
+  if (budget > max) {
+    throw new Error(
+      'Refusing to sign the SUI transfer: the node asks for an implausible gas budget ' +
+        `(${budget} MIST, at most ${max} expected for ${objects} gas object(s)); nothing was sent.`
+    )
+  }
+}
+
 const transfer = async config => {
   const { amount, receiver, network, privateKey, rpc } = config
   validateSuiAddress(receiver)
@@ -344,26 +639,154 @@ const transfer = async config => {
   // `config.client` lets the unit tests inject a fake node client.
   const client = config.client || getClient(SuiGrpcClient, network, rpc)
   const signer = new MPCSigner(privateKey)
-  // `tx.gas` covers both Coin objects and the address balance: the node adds
-  // the address balance to the gas payment when it selects gas.
-  const funds = await getFunds(client, signer.toSuiAddress(), SUI_COIN_TYPE)
+  const owner = signer.toSuiAddress()
+  const funds = await getFunds(client, owner, SUI_COIN_TYPE)
   console.log(`Balance: ${describeFunds(funds, 'SUI', SUI_DECIMALS)}`)
   if (funds.total < bigIntAmount) {
     throw new Error(
       `Insufficient SUI: need ${amount}, have ${describeFunds(funds, 'SUI', SUI_DECIMALS)}`
     )
   }
-  const tx = new Transaction()
-  const [coin] = tx.splitCoins(tx.gas, [tx.pure.u64(bigIntAmount)])
-  tx.transferObjects([coin], receiver)
-  let digest
-  try {
-    digest = await executeAndVerify(client, tx, signer)
-  } catch (err) {
-    throw withGasHint(err, funds)
+  const report = digest =>
+    logReceipt('SUI', `https://suiscan.xyz/${network}/tx/${digest}`)
+
+  // Gas coin path: the node pays gas from every SUI Coin object (and the
+  // address balance, via a reservation) and merges them into the address
+  // balance (or, with no address balance, into one Coin).
+  const viaGasCoin = async () => {
+    const tx = new Transaction()
+    const [coin] = tx.splitCoins(tx.gas, [tx.pure.u64(bigIntAmount)])
+    tx.transferObjects([coin], receiver)
+    // Build here, exactly as signAndExecuteTransaction would, so that the gas
+    // budget can be checked before signing.
+    tx.setSenderIfNotSet(owner)
+    let bytes
+    try {
+      bytes = await tx.build({ client })
+    } catch (err) {
+      throw withGasHint(err, funds)
+    }
+    checkGasCoinBudget(tx.getData().gasData)
+    let digest
+    try {
+      digest = await executeAndVerify(client, bytes, signer)
+    } catch (err) {
+      throw withGasHint(err, funds)
+    }
+    report(digest)
   }
-  const explorer = `https://suiscan.xyz/${network}/tx/${digest}`
-  logReceipt('SUI', explorer)
+  if (!funds.splitKnown || funds.addressBalance === 0n) {
+    return viaGasCoin()
+  }
+
+  const coins = await getTargetCoinObjects(client, SUI_COIN_TYPE, owner)
+  const coinSum = coins.reduce((sum, coin) => sum + BigInt(coin.balance), 0n)
+  if (coinSum !== funds.coinBalance) {
+    // The Coin list and the balance disagree (e.g. a transfer landed between
+    // the two reads): do not plan with them, use the gas coin path.
+    console.log(
+      `Coin objects of SUI do not add up to the coin balance (${coinSum} vs ${funds.coinBalance}); ` +
+        'paying gas with the gas coin.'
+    )
+    return viaGasCoin()
+  }
+  if (coins.some(coin => !isSuiCoinType(coin.type))) {
+    throw new Error(
+      'The node listed a Coin object that is not a Coin<SUI>; nothing was sent. Check the RPC node.'
+    )
+  }
+  const probed = await probeAddressBalanceGas(client, Transaction, owner, receiver)
+  if (probed === null) {
+    console.log(
+      'The address balance cannot pay the gas budget; paying gas with the gas coin ' +
+        '(Coin objects and address balance are merged into the address balance).'
+    )
+    return viaGasCoin()
+  }
+  let gasBudget = probed.budget
+  // The price may at most double should the epoch change between the probe
+  // and the transfer; MAX_SUI_GAS_PRICE caps it in any case.
+  const maxPrice = probed.price * 2n
+
+  for (let attempt = 1; attempt <= MAX_GAS_ATTEMPTS; attempt += 1) {
+    if (gasBudget >= funds.addressBalance) {
+      console.log(
+        'The address balance cannot pay the gas budget; paying gas with the gas coin.'
+      )
+      return viaGasCoin()
+    }
+    const plan = planSuiFunding({
+      amount: bigIntAmount,
+      addressBalance: funds.addressBalance,
+      coins,
+      gasBudget,
+    })
+    const tx = new Transaction()
+    tx.setSender(owner)
+    buildSuiTransfer(tx, { plan, amount: bigIntAmount, receiver })
+    let bytes
+    let retryBudget = null
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      bytes = await tx.build({ client })
+    } catch (err) {
+      retryBudget = parseGasBudget(err?.message)
+      if (retryBudget === null || retryBudget <= gasBudget) {
+        throw withGasHint(err, funds)
+      }
+    }
+    if (bytes) {
+      const data = tx.getData()
+      if (data.gasData.payment?.length) {
+        // The node wanted more gas than the address balance keeps back and
+        // picked Coin objects instead. Its budget (plus loading cost) is an
+        // upper bound for the real one: retry with it.
+        retryBudget = BigInt(data.gasData.budget)
+        if (retryBudget <= gasBudget) retryBudget = gasBudget + 1000000n
+      } else {
+        verifySuiTransfer(data, {
+          plan,
+          amount: bigIntAmount,
+          receiver,
+          owner,
+          maxBudget: gasBudget,
+          maxPrice,
+        })
+        console.log(
+          `Sending ${formatUnits(bigIntAmount, SUI_DECIMALS)} SUI (${plan.kind}): ` +
+            `${formatUnits(plan.withdraw, SUI_DECIMALS)} from the address balance${
+            plan.coins.length
+              ? ` + ${plan.coins.length} Coin object(s), ` +
+                `${formatUnits(plan.remainder, SUI_DECIMALS)} SUI stays in the Coin`
+              : ', no Coin object touched'
+            }; gas paid from the address balance, budget ${formatUnits(
+              BigInt(data.gasData.budget),
+              SUI_DECIMALS
+            )} SUI`
+        )
+        let digest
+        try {
+          // Sign exactly the bytes the node resolved and checked.
+          // eslint-disable-next-line no-await-in-loop
+          digest = await executeAndVerify(client, bytes, signer)
+        } catch (err) {
+          throw withGasHint(err, funds)
+        }
+        return report(digest)
+      }
+    }
+    if (retryBudget > MAX_SUI_GAS_BUDGET) {
+      throw new Error(
+        `The node asks for an implausible gas budget (${retryBudget} MIST); ` +
+          'nothing was sent. Check the RPC node.'
+      )
+    }
+    gasBudget = retryBudget
+  }
+  throw new Error(
+    'Could not build a SUI transfer whose gas the address balance pays ' +
+      `after ${MAX_GAS_ATTEMPTS} attempts; nothing was sent.`
+  )
 }
 
 const ftTransfer = async config => {
@@ -488,6 +911,9 @@ module.exports = {
   normalizeFunds,
   planTokenFunding,
   buildTokenTransfer,
+  planSuiFunding,
+  buildSuiTransfer,
+  verifySuiTransfer,
   selectCoins,
   withGasHint,
   parseGasBudget,

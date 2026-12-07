@@ -12,6 +12,9 @@ import {
   handleException,
   planTokenFunding,
   buildTokenTransfer,
+  planSuiFunding,
+  buildSuiTransfer,
+  verifySuiTransfer,
   selectCoins,
   withGasHint,
   parseGasBudget,
@@ -27,11 +30,15 @@ const TOKEN = '0x2::sui::SUI'
 const USDT =
   '0xaeb43b38a849ca57db490eea40d0d62ec76e57e9d0abbef83a688a257048969d::usdt::USDT'
 
-const coin = (n, balance) => ({
+const SUI_COIN = '0x0000000000000000000000000000000000000000000000000000000000000002::coin::Coin<0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI>'
+const USDC_COIN = '0x0000000000000000000000000000000000000000000000000000000000000002::coin::Coin<0xa1ec7fc00a6f40db9693ad1415d0c193ad3906494428cf252621037bd7117e29::usdc::USDC>'
+// `type` is what listCoins reports; the token tests ignore it.
+const coin = (n, balance, type = SUI_COIN) => ({
   objectId: `0x${String(n).padStart(64, '0')}`,
   version: String(100 + n),
   digest: '11111111111111111111111111111111',
   balance: String(balance),
+  type,
 })
 
 describe('toBaseUnits', () => {
@@ -270,16 +277,70 @@ const u64Of = (data, arg) =>
 const addressOf = (data, arg) =>
   `0x${Buffer.from(data.inputs[arg.Input].Pure.bytes, 'base64').toString('hex')}`
 
+/**
+ * Mimics the node's gas selection for a transaction that leaves gas to it:
+ * without the gas coin and with `ab - SUI withdrawals >= budget` the address
+ * balance pays (payment []); otherwise Coin objects (`spareCoins`) are picked,
+ * or the "required budget" error is thrown.
+ */
+const VALID_DURING = {
+  $kind: 'ValidDuring',
+  ValidDuring: {
+    minEpoch: '1306',
+    maxEpoch: '1307',
+    minTimestamp: null,
+    maxTimestamp: null,
+    chain: '4btiuiMPvEENsttpZC7CZ53DruC3MAgfznDbASZ7DR6S',
+    nonce: 3141592653,
+  },
+}
+const fakeNode = ({ ab, budget = 2988000n, price = '1000', spareCoins = 0, gasCoins = 1, gasCoinBudget, resolved, tamper }) => () =>
+  async (txData, options, next) => {
+    const usesGas = JSON.stringify(txData.commands).includes('GasCoin')
+    const withdrawn = txData.inputs
+      .filter(i => i.$kind === 'FundsWithdrawal')
+      .reduce((sum, i) => sum + BigInt(i.FundsWithdrawal.reservation.MaxAmountU64), 0n)
+    const g = typeof budget === 'function' ? budget(txData) : budget
+    txData.gasData.price = price
+    const objectRefs = (count, from) => Array.from({ length: count }, (_, n) => ({
+      objectId: `0x${String(from + n).padStart(64, '0')}`,
+      version: '1',
+      digest: '11111111111111111111111111111111',
+    }))
+    if (usesGas) {
+      // gas coin path: the node pays with (a reservation and) Coin objects
+      txData.gasData.payment = objectRefs(gasCoins, 800)
+      txData.gasData.budget = String(gasCoinBudget ?? g)
+    } else if (ab - withdrawn >= g) {
+      txData.gasData.payment = []
+      txData.gasData.budget = String(g)
+      // like select_gas: an address balance paid transaction gets a validity window
+      txData.expiration = VALID_DURING
+    } else if (spareCoins > 0) {
+      txData.gasData.payment = objectRefs(spareCoins, 900)
+      txData.gasData.budget = String(g + 600000n * BigInt(spareCoins - 1))
+    } else {
+      throw new Error(
+        `Unable to perform gas selection due to insufficient SUI balance (in address balance or coins) to satisfy required budget ${g}.`
+      )
+    }
+    if (tamper && withdrawn !== 1n) tamper(txData)
+    if (resolved) resolved.push(JSON.parse(JSON.stringify(txData.gasData)))
+    return next()
+  }
+
 const fakeClient = ({
   balance,
   coins = [],
   decimals = 6,
   symbol = 'USDT',
   execute,
+  node,
 }) => {
   const executed = []
   return {
     executed,
+    core: { resolveTransactionPlugin: fakeNode(node ?? { ab: 0n }) },
     getBalance: jest.fn(async () => ({ balance })),
     listCoins: jest.fn(async () => ({
       objects: coins,
@@ -396,10 +457,241 @@ describe('ftTransfer orchestration', () => {
     const client = fakeClient({ balance: bal(5000000000, 5000000000, 0) })
     await ftTransfer({ amount: '1', receiver: RECEIVER, network: 'testnet', privateKey: KEY, ftoken, client })
     expect(client.getCoinMetadata).not.toHaveBeenCalled()
-    const data = client.executed[0].getData()
+    const data = await txDataOf(client.executed[0])
     expect(data.commands.map(c => c.$kind)).toEqual(['SplitCoins', 'TransferObjects'])
     expect(data.commands[0].SplitCoins.coin.$kind).toBe('GasCoin')
     expect(u64Of(data, data.commands[0].SplitCoins.amounts[0])).toBe(1000000000n)
+  })
+})
+
+const G = 2988000n
+const txDataOf = async executed =>
+  executed instanceof Uint8Array
+    ? (await loadSdk()).Transaction.from(executed).getData()
+    : executed.getData()
+const withdrawnOf = data =>
+  data.inputs
+    .filter(i => i.$kind === 'FundsWithdrawal')
+    .map(i => BigInt(i.FundsWithdrawal.reservation.MaxAmountU64))
+const usesGasCoin = data => JSON.stringify(data.commands).includes('GasCoin')
+
+describe('planSuiFunding', () => {
+  const coins = [coin(1, 400), coin(2, 300)]
+  test('N1: address balance covers amount + gas, no Coin used', () => {
+    expect(planSuiFunding({ amount: 100n, addressBalance: 150n, coins, gasBudget: 50n }))
+      .toEqual({ kind: 'N1', withdraw: 100n, coins: [], remainder: 0n })
+  })
+  test('N1 boundary: address balance = amount + gas exactly', () => {
+    expect(planSuiFunding({ amount: 100n, addressBalance: 150n, coins: [], gasBudget: 50n }).kind).toBe('N1')
+  })
+  test('N2 one MIST short of N1: redeem amount - 1, the smallest sufficient top up from Coin', () => {
+    const plan = planSuiFunding({ amount: 100n, addressBalance: 149n, coins, gasBudget: 50n })
+    expect(plan.kind).toBe('N2')
+    expect(plan.withdraw).toBe(99n)
+    expect(plan.coins.map(c => c.balance)).toEqual(['400'])
+    expect(plan.remainder).toBe(399n)
+  })
+  test('N2 keeps exactly the gas budget in the address balance', () => {
+    const plan = planSuiFunding({ amount: 500n, addressBalance: 120n, coins, gasBudget: 50n })
+    expect(plan.withdraw).toBe(70n)
+    expect(plan.coins).toHaveLength(2)
+    expect(plan.remainder).toBe(270n) // 70 + 400 + 300 - 500
+    expect(plan.withdraw + 400n + 300n - plan.remainder).toBe(500n)
+  })
+  test('V-101: address balance = gas budget (nothing to redeem) is refused; the caller uses the gas coin', () => {
+    expect(() =>
+      planSuiFunding({ amount: 350n, addressBalance: 50n, coins, gasBudget: 50n })
+    ).toThrow('cannot pay the gas budget')
+  })
+  test('address balance = gas budget + 1 redeems 1 MIST', () => {
+    const plan = planSuiFunding({ amount: 350n, addressBalance: 51n, coins, gasBudget: 50n })
+    expect(plan).toMatchObject({ kind: 'N2', withdraw: 1n, remainder: 51n })
+  })
+  test('sending everything (total - gas) leaves a zero remainder', () => {
+    const plan = planSuiFunding({ amount: 770n, addressBalance: 120n, coins, gasBudget: 50n })
+    expect(plan).toMatchObject({ kind: 'N2', withdraw: 70n, remainder: 0n })
+  })
+  test('one MIST more than total - gas is refused with the maximum', () => {
+    expect(() =>
+      planSuiFunding({ amount: 771n, addressBalance: 120n, coins, gasBudget: 50n })
+    ).toThrow(/Insufficient SUI[\s\S]*Send at most 0\.00000077 SUI/)
+  })
+  test('only 1 MIST above gas: at most 1 MIST can be sent', () => {
+    expect(() =>
+      planSuiFunding({ amount: 2n, addressBalance: 51n, coins: [], gasBudget: 50n })
+    ).toThrow('Send at most 0.000000001 SUI')
+  })
+  test('refuses when the address balance cannot pay gas (caller must use the gas coin)', () => {
+    expect(() =>
+      planSuiFunding({ amount: 1n, addressBalance: 49n, coins, gasBudget: 50n })
+    ).toThrow('cannot pay the gas budget')
+  })
+  test('works above 2^53', () => {
+    const big = 18446744073709551000n
+    const plan = planSuiFunding({ amount: big - G, addressBalance: big, coins: [], gasBudget: G })
+    expect(plan).toMatchObject({ kind: 'N1', withdraw: big - G })
+  })
+})
+
+describe('buildSuiTransfer / verifySuiTransfer', () => {
+  const build = async (plan, amount) => {
+    const { Transaction } = await loadSdk()
+    const tx = new Transaction()
+    buildSuiTransfer(tx, { plan, amount, receiver: RECEIVER })
+    const data = tx.getData()
+    data.gasData.payment = []
+    data.gasData.budget = '2988000'
+    data.gasData.price = '1000'
+    return data
+  }
+  const coins = [coin(1, 400), coin(2, 300)]
+  const plan = (amount, ab) => planSuiFunding({ amount, addressBalance: ab, coins, gasBudget: 50n })
+
+  test('N1: redeem_funds<SUI>(amount) + transfer, no Coin, no gas coin', async () => {
+    const data = await build(plan(100n, 150n), 100n)
+    expect(data.commands.map(c => c.$kind)).toEqual(['MoveCall', 'TransferObjects'])
+    expect(data.commands[0].MoveCall.function).toBe('redeem_funds')
+    expect(data.commands[0].MoveCall.typeArguments).toEqual([TOKEN])
+    expect(withdrawnOf(data)).toEqual([100n])
+    expect(data.inputs.some(i => i.Object)).toBe(false)
+    expect(usesGasCoin(data)).toBe(false)
+    expect(() => verifySuiTransfer(data, { plan: plan(100n, 150n), amount: 100n, receiver: RECEIVER })).not.toThrow()
+  })
+  test('N2: redeem, merge into the largest Coin, split exactly the amount', async () => {
+    const p = plan(100n, 149n)
+    const data = await build(p, 100n)
+    expect(data.commands.map(c => c.$kind)).toEqual(['MoveCall', 'MergeCoins', 'SplitCoins', 'TransferObjects'])
+    expect(withdrawnOf(data)).toEqual([99n])
+    expect(u64Of(data, data.commands[2].SplitCoins.amounts[0])).toBe(100n)
+    expect(usesGasCoin(data)).toBe(false)
+    expect(() => verifySuiTransfer(data, { plan: p, amount: 100n, receiver: RECEIVER })).not.toThrow()
+  })
+  test('N2 zero remainder destroys the emptied Coin', async () => {
+    const data = await build(plan(770n, 120n), 770n)
+    const last = data.commands[data.commands.length - 1]
+    expect(last.MoveCall.function).toBe('destroy_zero')
+    expect(last.MoveCall.typeArguments).toEqual([TOKEN])
+  })
+  test('V-101: building an N2 without a withdrawal is refused', async () => {
+    const { Transaction } = await loadSdk()
+    expect(() =>
+      buildSuiTransfer(new Transaction(), {
+        plan: { kind: 'N2', withdraw: 0n, coins: [coins[0]], remainder: 50n },
+        amount: 350n,
+        receiver: RECEIVER,
+      })
+    ).toThrow('must redeem')
+  })
+  test('verify refuses gas payment objects', async () => {
+    const p = plan(100n, 150n)
+    const data = await build(p, 100n)
+    data.gasData.payment = [{ objectId: '0x1', version: '1', digest: 'x' }]
+    expect(() => verifySuiTransfer(data, { plan: p, amount: 100n, receiver: RECEIVER })).toThrow('Coin objects to pay gas')
+  })
+  test('verify refuses a different amount, withdrawal or receiver', async () => {
+    const p = plan(100n, 149n)
+    const data = await build(p, 100n)
+    expect(() => verifySuiTransfer(data, { plan: p, amount: 101n, receiver: RECEIVER })).toThrow('split amount')
+    expect(() => verifySuiTransfer(data, { plan: { ...p, withdraw: 98n }, amount: 100n, receiver: RECEIVER })).toThrow('withdrawal')
+    expect(() => verifySuiTransfer(data, { plan: p, amount: 100n, receiver: `0x${'ab'.repeat(32)}` })).toThrow('receiver')
+    const n1 = plan(100n, 150n)
+    const n1Data = await build(n1, 100n)
+    expect(() => verifySuiTransfer(n1Data, { plan: { ...n1, withdraw: 99n }, amount: 100n, receiver: RECEIVER })).toThrow()
+  })
+  test('verify refuses the gas coin', async () => {
+    const { Transaction } = await loadSdk()
+    const tx = new Transaction()
+    const [c] = tx.splitCoins(tx.gas, [tx.pure.u64(100n)])
+    tx.transferObjects([c], RECEIVER)
+    const data = tx.getData()
+    data.gasData.payment = []
+    data.gasData.budget = '2988000'
+    data.gasData.price = '1000'
+    expect(() => verifySuiTransfer(data, { plan: { kind: 'N2', withdraw: 1n, coins: [], remainder: 1n }, amount: 100n, receiver: RECEIVER })).toThrow('gas coin')
+  })
+})
+
+describe('verifySuiTransfer rejects anything but the planned transaction', () => {
+  const OWNER = `0x${'cd'.repeat(32)}`
+  const OTHER = `0x${'ef'.repeat(32)}`
+  const coins = [coin(1, 400), coin(2, 300)]
+  const plans = {
+    n1: planSuiFunding({ amount: 100n, addressBalance: 150n, coins, gasBudget: 50n }),
+    n2: planSuiFunding({ amount: 500n, addressBalance: 120n, coins, gasBudget: 50n }), // remainder 270
+    n2zero: planSuiFunding({ amount: 770n, addressBalance: 120n, coins, gasBudget: 50n }), // remainder 0
+  }
+  const amounts = { n1: 100n, n2: 500n, n2zero: 770n }
+  const built = async key => {
+    const { Transaction } = await loadSdk()
+    const tx = new Transaction()
+    tx.setSender(OWNER)
+    buildSuiTransfer(tx, { plan: plans[key], amount: amounts[key], receiver: RECEIVER })
+    const data = JSON.parse(JSON.stringify(tx.getData()))
+    data.gasData = { payment: [], budget: '50', price: '1000', owner: null }
+    return data
+  }
+  const opts = key => ({ plan: plans[key], amount: amounts[key], receiver: RECEIVER, owner: OWNER, maxBudget: 50n, maxPrice: 2000n })
+  const pureAddr = addr => ({ $kind: 'Pure', Pure: { bytes: Buffer.from(addr.slice(2), 'hex').toString('base64') } })
+  const pureU64In = v => { const b = Buffer.alloc(8); b.writeBigUInt64LE(v); return { $kind: 'Pure', Pure: { bytes: b.toString('base64') } } }
+
+  test.each(['n1', 'n2', 'n2zero'])('%s as built passes', async key => {
+    const data = await built(key)
+    expect(() => verifySuiTransfer(data, opts(key))).not.toThrow()
+  })
+
+  const cases = [
+    ['n2', 'an extra command', d => { d.commands.push(JSON.parse(JSON.stringify(d.commands[d.commands.length - 1]))) }, 'unexpected'],
+    ['n1', 'an extra command', d => { d.commands.push(JSON.parse(JSON.stringify(d.commands[1]))) }, 'N1 commands'],
+    ['n2', 'transferring the primary Coin instead of the split result', d => {
+      const t = d.commands.find(c => c.TransferObjects)
+      t.TransferObjects.objects = [{ $kind: 'Input', Input: 0, type: 'object' }]
+    }, 'transfer'],
+    ['n1', 'transferring something else than the redeemed Coin', d => {
+      d.commands[1].TransferObjects.objects = [{ $kind: 'NestedResult', NestedResult: [1, 0] }]
+    }, 'transfer'],
+    ['n2', 'a second receiver', d => {
+      d.inputs.push(pureAddr(OTHER), pureU64In(1n))
+      const n = d.commands.length
+      d.commands.push(
+        { $kind: 'SplitCoins', SplitCoins: { coin: { $kind: 'Input', Input: 0, type: 'object' }, amounts: [{ $kind: 'Input', Input: d.inputs.length - 1, type: 'pure' }] } },
+        { $kind: 'TransferObjects', TransferObjects: { objects: [{ $kind: 'NestedResult', NestedResult: [n, 0] }], address: { $kind: 'Input', Input: d.inputs.length - 2, type: 'pure' } } },
+      )
+    }, 'unexpected'],
+    ['n2', 'another receiver', d => {
+      const t = d.commands.find(c => c.TransferObjects)
+      d.inputs[t.TransferObjects.address.Input] = pureAddr(OTHER)
+    }, 'receiver'],
+    ['n1', 'another receiver', d => { d.inputs[d.commands[1].TransferObjects.address.Input] = pureAddr(OTHER) }, 'receiver'],
+    ['n2', 'payment objects', d => { d.gasData.payment = [{ objectId: coins[1].objectId, version: '1', digest: 'x' }] }, 'Coin objects to pay gas'],
+    ['n1', 'payment undefined', d => { d.gasData.payment = undefined }, 'Coin objects to pay gas'],
+    ['n2', 'a GasCoin reference', d => { d.commands.find(c => c.MergeCoins).MergeCoins.sources.push({ $kind: 'GasCoin', GasCoin: true }) }, 'gas coin'],
+    ['n1', 'budget above the planned budget', d => { d.gasData.budget = '51' }, 'gas budget'],
+    ['n1', 'budget above the hard cap', d => { d.gasData.budget = '100000001' }, 'gas budget'],
+    ['n1', 'no budget', d => { d.gasData.budget = null }, 'gas budget'],
+    ['n1', 'price above the allowed price', d => { d.gasData.price = '2001' }, 'gas price'],
+    ['n1', 'price zero', d => { d.gasData.price = '0' }, 'gas price'],
+    ['n1', 'another sender', d => { d.sender = OTHER }, 'sender'],
+    ['n1', 'another gas owner', d => { d.gasData.owner = OTHER }, 'gas owner'],
+    ['n2', 'split amount + 1', d => { d.inputs[d.commands.find(c => c.SplitCoins).SplitCoins.amounts[0].Input] = pureU64In(501n) }, 'split amount'],
+    ['n2', 'split amount - 1', d => { d.inputs[d.commands.find(c => c.SplitCoins).SplitCoins.amounts[0].Input] = pureU64In(499n) }, 'split amount'],
+    ['n1', 'withdrawal + 1', d => { d.inputs.find(i => i.FundsWithdrawal).FundsWithdrawal.reservation.MaxAmountU64 = '101' }, 'withdrawal'],
+    ['n2', 'withdrawal - 1', d => { d.inputs.find(i => i.FundsWithdrawal).FundsWithdrawal.reservation.MaxAmountU64 = '69' }, 'withdrawal'],
+    ['n1', 'a withdrawal of another coin type', d => { d.inputs.find(i => i.FundsWithdrawal).FundsWithdrawal.typeArg.Balance = USDT }, 'not SUI'],
+    ['n1', 'a withdrawal from someone else', d => { d.inputs.find(i => i.FundsWithdrawal).FundsWithdrawal.withdrawFrom = { $kind: 'Sponsor', Sponsor: true } }, 'not SUI from the sender'],
+    ['n1', 'redeem of another coin type', d => { d.commands[0].MoveCall.typeArguments = [USDT] }, 'N1 commands'],
+    ['n2', 'an unplanned Coin input', d => { d.inputs.push({ $kind: 'Object', Object: { $kind: 'ImmOrOwnedObject', ImmOrOwnedObject: { objectId: coin(9, 1).objectId, version: '1', digest: 'x' } } }) }, 'object inputs'],
+    ['n2', 'a missing merge source', d => { d.commands.find(c => c.MergeCoins).MergeCoins.sources.pop() }, 'merge sources'],
+    ['n2', 'a different merge destination', d => { d.commands.find(c => c.MergeCoins).MergeCoins.destination = { $kind: 'NestedResult', NestedResult: [0, 0] } }, 'merge destination'],
+    ['n2zero', 'a missing destroy_zero', d => { d.commands.pop() }, 'destroy_zero'],
+    ['n2zero', 'destroy_zero of another Coin', d => { d.commands[d.commands.length - 1].MoveCall.arguments = [{ $kind: 'NestedResult', NestedResult: [0, 0] }] }, 'destroy_zero'],
+    ['n2', 'a destroy_zero although Coin is left', d => {
+      d.commands.push({ $kind: 'MoveCall', MoveCall: { package: '0x2', module: 'coin', function: 'destroy_zero', typeArguments: [TOKEN], arguments: [{ $kind: 'Input', Input: 0, type: 'object' }] } })
+    }, 'extra commands'],
+  ]
+  test.each(cases)('%s: refuses %s', async (key, _, mutate, message) => {
+    const data = await built(key)
+    mutate(data)
+    expect(() => verifySuiTransfer(data, opts(key))).toThrow(message)
   })
 })
 
@@ -411,21 +703,291 @@ describe('transfer orchestration (SUI)', () => {
   afterEach(() => log.mockRestore())
   const run = (client, amount) =>
     transfer({ amount, receiver: RECEIVER, network: 'testnet', privateKey: KEY, client })
+  const printed = () => log.mock.calls.map(c => c.join(' ')).join('\n')
+  const sent = async client => {
+    expect(client.executed).toHaveLength(1)
+    return txDataOf(client.executed[0])
+  }
 
-  test('splits the gas coin by the amount and sends it to the receiver', async () => {
-    const client = fakeClient({ balance: bal(3000000000, 1000000000, 2000000000) })
+  test('no address balance: the original gas coin path, unchanged', async () => {
+    const client = fakeClient({ balance: bal(3000000000, 3000000000, 0), coins: [coin(1, 3000000000)], node: { ab: 0n } })
     await run(client, '1.5')
-    const data = client.executed[0].getData()
+    const data = await sent(client)
+    expect(data.commands.map(c => c.$kind)).toEqual(['SplitCoins', 'TransferObjects'])
     expect(data.commands[0].SplitCoins.coin.$kind).toBe('GasCoin')
     expect(u64Of(data, data.commands[0].SplitCoins.amounts[0])).toBe(1500000000n)
     expect(addressOf(data, data.commands[1].TransferObjects.address)).toBe(RECEIVER)
-    expect(log.mock.calls.map(c => c.join(' ')).join('\n')).toContain('address balance 2')
+    expect(client.listCoins).not.toHaveBeenCalled()
+  })
+
+  test('N1: address balance pays amount and gas, Coin objects untouched', async () => {
+    const coins = [coin(1, 1000000000)]
+    const client = fakeClient({ balance: bal(3000000000, 1000000000, 2000000000), coins, node: { ab: 2000000000n } })
+    await run(client, '1.5')
+    const data = await sent(client)
+    expect(data.commands.map(c => c.$kind)).toEqual(['MoveCall', 'TransferObjects'])
+    expect(withdrawnOf(data)).toEqual([1500000000n])
+    expect(data.gasData.payment).toEqual([])
+    expect(data.inputs.some(i => i.Object)).toBe(false)
+    expect(addressOf(data, data.commands[1].TransferObjects.address)).toBe(RECEIVER)
+    expect(printed()).toContain('(N1)')
+    expect(printed()).toContain('no Coin object touched')
+  })
+
+  test('N1 boundary: amount = address balance - gas', async () => {
+    const client = fakeClient({ balance: bal(1000000000, 0, 1000000000), node: { ab: 1000000000n } })
+    await run(client, '0.997012')
+    const data = await sent(client)
+    expect(withdrawnOf(data)).toEqual([1000000000n - G])
+  })
+
+  test('N2: address balance minus gas is redeemed, Coin tops up, the rest stays in Coin', async () => {
+    const coins = [coin(1, 400000000), coin(2, 300000000)]
+    const client = fakeClient({ balance: bal(1200000000, 700000000, 500000000), coins, node: { ab: 500000000n } })
+    await run(client, '0.6')
+    const data = await sent(client)
+    expect(data.commands.map(c => c.$kind)).toEqual(['MoveCall', 'MergeCoins', 'SplitCoins', 'TransferObjects'])
+    expect(withdrawnOf(data)).toEqual([500000000n - G])
+    const merge = data.commands[1].MergeCoins
+    expect(data.inputs[merge.destination.Input].Object.ImmOrOwnedObject.objectId).toBe(coins[0].objectId)
+    expect(u64Of(data, data.commands[2].SplitCoins.amounts[0])).toBe(600000000n)
+    expect(data.gasData.payment).toEqual([])
+    expect(usesGasCoin(data)).toBe(false)
+    // 497012000 + 400000000 - 600000000 stays in the Coin
+    expect(printed()).toContain('0.297012 SUI stays in the Coin')
+  })
+
+  test('N1 one MIST over the boundary becomes N2', async () => {
+    const coins = [coin(1, 5000)]
+    const client = fakeClient({ balance: bal(1000005000, 5000, 1000000000), coins, node: { ab: 1000000000n } })
+    await run(client, '0.997012001')
+    const data = await sent(client)
+    expect(withdrawnOf(data)).toEqual([1000000000n - G])
+    expect(u64Of(data, data.commands.find(c => c.SplitCoins).SplitCoins.amounts[0])).toBe(997012001n)
+  })
+
+  test('send everything: total - gas is accepted, Coin destroyed', async () => {
+    const coins = [coin(1, 400000000), coin(2, 300000000)]
+    const client = fakeClient({ balance: bal(1200000000, 700000000, 500000000), coins, node: { ab: 500000000n } })
+    await run(client, '1.197012')
+    const data = await sent(client)
+    expect(data.commands.map(c => c.$kind)).toEqual(['MoveCall', 'MergeCoins', 'SplitCoins', 'TransferObjects', 'MoveCall'])
+    expect(data.commands[4].MoveCall.function).toBe('destroy_zero')
+    expect(u64Of(data, data.commands[2].SplitCoins.amounts[0])).toBe(1197012000n)
+  })
+
+  test('total - gas + 1 MIST is refused before signing, with the maximum', async () => {
+    const coins = [coin(1, 400000000), coin(2, 300000000)]
+    const client = fakeClient({ balance: bal(1200000000, 700000000, 500000000), coins, node: { ab: 500000000n } })
+    await expect(run(client, '1.197012001')).rejects.toThrow(/Send at most 1\.197012 SUI/)
+    expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
+  })
+
+  test('address balance = gas budget + 1: 1 MIST redeemed, Coin funds the rest, gas from the address balance', async () => {
+    const coins = [coin(1, 100000000)]
+    const client = fakeClient({ balance: bal(100000001n + G, 100000000, G + 1n), coins, node: { ab: G + 1n } })
+    await run(client, '0.05')
+    const data = await sent(client)
+    expect(withdrawnOf(data)).toEqual([1n])
+    expect(data.commands.map(c => c.$kind)).toEqual(['MoveCall', 'MergeCoins', 'SplitCoins', 'TransferObjects'])
+    expect(u64Of(data, data.commands[2].SplitCoins.amounts[0])).toBe(50000000n)
+    expect(data.gasData.payment).toEqual([])
+  })
+
+  test('address balance = gas budget exactly: the 1 MIST probe fails, gas coin path (safe fallback)', async () => {
+    const coins = [coin(1, 100000000)]
+    const client = fakeClient({ balance: bal(100000000n + G, 100000000, G), coins, node: { ab: G } })
+    await run(client, '0.05')
+    expect((await sent(client)).commands[0].SplitCoins.coin.$kind).toBe('GasCoin')
+  })
+
+  test('N3: address balance below the gas budget falls back to the gas coin path', async () => {
+    const coins = [coin(1, 100000000)]
+    const client = fakeClient({ balance: bal(101000000, 100000000, 1000000), coins, node: { ab: 1000000n } })
+    await run(client, '0.05')
+    const data = await sent(client)
+    expect(data.commands[0].SplitCoins.coin.$kind).toBe('GasCoin')
+    expect(u64Of(data, data.commands[0].SplitCoins.amounts[0])).toBe(50000000n)
+    expect(printed()).toContain('cannot pay the gas budget')
+  })
+
+  test('N3: the probe getting Coin gas also falls back to the gas coin path', async () => {
+    const coins = [coin(1, 100000000)]
+    const client = fakeClient({ balance: bal(101000000, 100000000, 1000000), coins, node: { ab: 1000000n, spareCoins: 1 } })
+    await run(client, '0.05')
+    expect((await sent(client)).commands[0].SplitCoins.coin.$kind).toBe('GasCoin')
+  })
+
+  test('a larger budget for the real shape is retried with the node budget', async () => {
+    const coins = [coin(1, 400000000), coin(2, 300000000)]
+    const budget = data => (data.commands.some(c => c.MergeCoins) ? G + 1000000n : G)
+    const resolved = []
+    const client = fakeClient({ balance: bal(1200000000, 700000000, 500000000), coins, node: { ab: 500000000n, budget, resolved } })
+    await run(client, '0.6')
+    const data = await sent(client)
+    expect(withdrawnOf(data)).toEqual([500000000n - G - 1000000n])
+    expect(data.gasData.budget).toBe(String(G + 1000000n))
+    expect(u64Of(data, data.commands[2].SplitCoins.amounts[0])).toBe(600000000n)
+  })
+
+  test('the node choosing Coin gas for the real shape is never signed; retried', async () => {
+    const coins = [coin(1, 400000000), coin(2, 300000000)]
+    const budget = data => (data.commands.some(c => c.MergeCoins) ? G + 1000n : G)
+    const client = fakeClient({ balance: bal(1200000000, 700000000, 500000000), coins, node: { ab: 500000000n, budget, spareCoins: 2 } })
+    await run(client, '0.6')
+    const data = await sent(client)
+    expect(data.gasData.payment).toEqual([])
+    // the retry used the Coin-gas budget (G + 1000 + one extra coin's loading) as an upper bound
+    expect(withdrawnOf(data)).toEqual([500000000n - (G + 1000n + 600000n)])
+  })
+
+  test('gives up after repeated budget increases without signing', async () => {
+    let n = 0n
+    // the probe gets G; every real attempt needs a bit more than is kept back
+    const budget = data => {
+      const w = withdrawnOf(data).reduce((a, b) => a + b, 0n)
+      if (w === 1n) return G
+      n += 1n
+      return 5000000000n - w + n
+    }
+    const client = fakeClient({ balance: bal(6000000000, 1000000000, 5000000000), coins: [coin(1, 1000000000)], node: { ab: 5000000000n, budget } })
+    await expect(run(client, '4.9')).rejects.toThrow('nothing was sent')
+    expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
+  })
+
+  test('a budget above the address balance after a retry falls back to the gas coin path', async () => {
+    const coins = [coin(1, 400000000)]
+    const budget = data => (data.commands.some(c => c.SplitCoins) ? 20000000n : G)
+    const client = fakeClient({ balance: bal(410000000, 400000000, 10000000), coins, node: { ab: 10000000n, budget } })
+    await run(client, '0.3')
+    expect((await sent(client)).commands[0].SplitCoins.coin.$kind).toBe('GasCoin')
+  })
+
+  // V-101 (audit 2026-12-07_01): a hostile node reports a retry budget equal to
+  // the address balance so that nothing is redeemed, and lists a Coin of
+  // another token as SUI. Nothing may move that Coin.
+  test('V-101 regression: retry budget = address balance falls back to the gas coin path', async () => {
+    const AB = 3000000n
+    const usdcAsSui = coin(7, 5000000000) // type claims SUI, object is the user's USDC Coin
+    const budget = data => (withdrawnOf(data).join() === '1' ? G : AB)
+    const client = fakeClient({ balance: bal(5000000000n + AB, 5000000000, AB), coins: [usdcAsSui], node: { ab: AB, budget } })
+    await run(client, '1')
+    const data = await sent(client)
+    expect(data.commands.map(c => c.$kind)).toEqual(['SplitCoins', 'TransferObjects'])
+    expect(data.commands[0].SplitCoins.coin.$kind).toBe('GasCoin')
+    expect(data.inputs.some(i => i.Object)).toBe(false)
+  })
+
+  test('V-101 regression: the repro transaction (N2, no redeem, foreign Coin) is refused by verify', async () => {
+    const { Transaction } = await loadSdk()
+    const owner = `0x${'11'.repeat(32)}`
+    const usdc = coin(7, 5000000000, USDC_COIN)
+    const tx = new Transaction()
+    tx.setSender(owner)
+    const primary = tx.objectRef({ objectId: usdc.objectId, version: usdc.version, digest: usdc.digest })
+    const [part] = tx.splitCoins(primary, [tx.pure.u64(1000000000n)])
+    tx.transferObjects([part], RECEIVER)
+    const data = JSON.parse(JSON.stringify(tx.getData()))
+    data.gasData = { payment: [], budget: '3000000', price: '1000', owner: null }
+    const plan = { kind: 'N2', withdraw: 0n, coins: [usdc], remainder: 4000000000n }
+    expect(() => verifySuiTransfer(data, { plan, amount: 1000000000n, receiver: RECEIVER, owner, maxBudget: 3000000n, maxPrice: 2000n }))
+      .toThrow('address balance redeem is required')
+  })
+
+  test('V-101: a planned Coin whose listed type is not Coin<SUI> is refused by verify', async () => {
+    const { Transaction } = await loadSdk()
+    const owner = `0x${'11'.repeat(32)}`
+    const usdc = coin(7, 5000000000, USDC_COIN)
+    const plan = planSuiFunding({ amount: 1000000000n, addressBalance: 3000001n, coins: [usdc], gasBudget: 3000000n })
+    const tx = new Transaction()
+    tx.setSender(owner)
+    buildSuiTransfer(tx, { plan, amount: 1000000000n, receiver: RECEIVER })
+    const data = JSON.parse(JSON.stringify(tx.getData()))
+    data.gasData = { payment: [], budget: '3000000', price: '1000', owner: null }
+    expect(() => verifySuiTransfer(data, { plan, amount: 1000000000n, receiver: RECEIVER, owner, maxBudget: 3000000n, maxPrice: 2000n }))
+      .toThrow('not a Coin<SUI>')
+  })
+
+  test('V-101: listCoins(SUI) returning a non-SUI Coin is refused before anything is built', async () => {
+    const client = fakeClient({ balance: bal(5003000000n, 5000000000, 3000000), coins: [coin(7, 5000000000, USDC_COIN)], node: { ab: 3000000n } })
+    await expect(run(client, '1')).rejects.toThrow('not a Coin<SUI>')
+    expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
+  })
+
+  test('O-102: gas coin path refuses an inflated gas budget before signing', async () => {
+    const client = fakeClient({ balance: bal(3000000000, 3000000000, 0), coins: [coin(1, 3000000000)], node: { ab: 0n, gasCoinBudget: 100600001n } })
+    await expect(run(client, '1')).rejects.toThrow(/implausible gas budget \(100600001 MIST, at most 100600000/)
+    expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
+  })
+
+  test('O-102: gas coin path accepts the cap plus the loading allowance per gas object', async () => {
+    const client = fakeClient({ balance: bal(3000000000, 3000000000, 0), coins: [coin(1, 3000000000)], node: { ab: 0n, gasCoins: 256, gasCoinBudget: 100000000n + 256n * 600000n } })
+    await run(client, '1')
+    const data = await sent(client)
+    expect(data.gasData.payment).toHaveLength(256)
+    expect(data.commands[0].SplitCoins.coin.$kind).toBe('GasCoin')
+  })
+
+  test('O-102: the gas coin path still signs the same transaction as before (split gas coin + transfer)', async () => {
+    const client = fakeClient({ balance: bal(3000000000, 3000000000, 0), coins: [coin(1, 3000000000)] })
+    await run(client, '1.5')
+    const data = await sent(client)
+    expect(data.commands).toEqual([
+      { $kind: 'SplitCoins', SplitCoins: { coin: { $kind: 'GasCoin', GasCoin: true }, amounts: [{ $kind: 'Input', Input: 0 }] } },
+      { $kind: 'TransferObjects', TransferObjects: { objects: [{ $kind: 'NestedResult', NestedResult: [0, 0] }], address: { $kind: 'Input', Input: 1 } } },
+    ])
+    expect(data.inputs.map(i => i.$kind)).toEqual(['Pure', 'Pure'])
+    expect(u64Of(data, data.commands[0].SplitCoins.amounts[0])).toBe(1500000000n)
+    expect(addressOf(data, data.commands[1].TransferObjects.address)).toBe(RECEIVER)
+  })
+
+  test('stale Coin data falls back to the gas coin path (as before address balances)', async () => {
+    const client = fakeClient({ balance: bal(3000000000, 1000000000, 2000000000), coins: [coin(1, 5)], node: { ab: 2000000000n } })
+    await run(client, '1')
+    expect(printed()).toContain('do not add up')
+    const data = await sent(client)
+    expect(data.commands[0].SplitCoins.coin.$kind).toBe('GasCoin')
+    expect(u64Of(data, data.commands[0].SplitCoins.amounts[0])).toBe(1000000000n)
+  })
+
+  test('the signed bytes carry the node ValidDuring window unchanged', async () => {
+    const client = fakeClient({ balance: bal(3000000000, 1000000000, 2000000000), coins: [coin(1, 1000000000)], node: { ab: 2000000000n } })
+    await run(client, '1')
+    const data = await sent(client)
+    expect(data.expiration).toEqual(VALID_DURING)
+    expect(data.sender).toBe(data.gasData.owner ?? data.sender)
+  })
+
+  test.each([
+    ['budget above the planned budget', d => { d.gasData.budget = String(G + 1n) }, 'gas budget'],
+    ['price above twice the probed price', d => { d.gasData.price = '2001' }, 'gas price'],
+  ])('a node tampering with the gas (%s) is refused before signing', async (_, tamper, msg) => {
+    const client = fakeClient({ balance: bal(3000000000, 0, 3000000000), node: { ab: 3000000000n, tamper } })
+    await expect(run(client, '1')).rejects.toThrow(msg)
+    expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
+  })
+
+  test.each([
+    ['budget', { budget: 100000001n }],
+    ['price', { price: '100001' }],
+  ])('an implausible probed gas %s is refused', async (_, node) => {
+    const client = fakeClient({ balance: bal(3000000000, 0, 3000000000), node: { ab: 3000000000n, ...node } })
+    await expect(run(client, '1')).rejects.toThrow('implausible')
+    expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
+  })
+
+  test('a non gas error from the probe is not swallowed', async () => {
+    const client = fakeClient({ balance: bal(3000000000, 0, 3000000000), node: { ab: 3000000000n } })
+    client.core.resolveTransactionPlugin = () => async () => { throw new Error('connection reset') }
+    await expect(run(client, '1')).rejects.toThrow('connection reset')
+    expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
   })
 
   test('says so when the node reports no split', async () => {
     const client = fakeClient({ balance: bal(3000000000, 0, 0) })
     await run(client, '1')
-    expect(log.mock.calls.map(c => c.join(' ')).join('\n')).toContain('did not report')
+    expect(printed()).toContain('did not report')
+    expect((await sent(client)).commands[0].SplitCoins.coin.$kind).toBe('GasCoin')
   })
 
   test('rejects an amount above the total', async () => {
@@ -435,7 +997,7 @@ describe('transfer orchestration (SUI)', () => {
   })
 
   test('adds the balance split and the node gas budget to a gas selection failure', async () => {
-    const client = fakeClient({ balance: bal(2012000, 0, 2012000) })
+    const client = fakeClient({ balance: bal(2012000, 0, 2012000), node: { ab: 2012000n } })
     client.signAndExecuteTransaction.mockRejectedValue(
       new Error('Unable to perform gas selection due to insufficient SUI balance ... required budget 2988000.')
     )
@@ -445,16 +1007,17 @@ describe('transfer orchestration (SUI)', () => {
   })
 
   test('only adds the balance split when the gas error has no budget', async () => {
-    const client = fakeClient({ balance: bal(2012000, 0, 2012000) })
+    const client = fakeClient({ balance: bal(2012000, 0, 2012000), node: { ab: 2012000n } })
     client.signAndExecuteTransaction.mockRejectedValue(
       new Error('Unable to perform gas selection due to insufficient SUI balance')
     )
     await expect(run(client, '0.002')).rejects.toThrow(/address balance 0\.002012/)
   })
 
-  test('reports an on-chain failure with its digest', async () => {
+  test('reports an on-chain failure with its digest (address balance path too)', async () => {
     const client = fakeClient({
-      balance: bal(3000000000, 3000000000, 0),
+      balance: bal(3000000000, 0, 3000000000),
+      node: { ab: 3000000000n },
       execute: () => ({
         $kind: 'FailedTransaction',
         FailedTransaction: { digest: 'BAD', status: { error: { message: 'boom' } } },
