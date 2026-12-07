@@ -52,10 +52,10 @@ const validate = (name, value) => {
       if (isMaxAmount(value)) {
         return true
       }
-      if (value.trim() !== '' && !isNaN(Number(value))) {
+      if (value.trim() !== '' && Number.isFinite(Number(value)) && Number(value) > 0) {
         return true
       }
-      return `${name} must be a number, or max (Sui only)`
+      return `${name} must be a number greater than 0, or max (Sui only)`
     default:
       return true
   }

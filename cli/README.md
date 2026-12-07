@@ -32,7 +32,7 @@ amount     # value is transfer amount, or `max` (Sui only, any case) to send eve
 --privateKey, -k  # value is private key
 --network, -n     # value is mainnet or testnet
 --token, -t       # value is fungible token contract address. Default is native token (Optional)
---rpc, -r         # value is a custom RPC URL. (Optional)
+--rpc, -r         # value is a custom RPC URL. (Optional) Only use a node you trust: the node supplies balances, gas price and token decimals, and the CLI only limits them (see below).
 --memo, -m        # TON memo value. (Optional)
 --decimals        # Sui token decimals, checked against the node (see below). (Optional)
 --yes, -y         # automatic yes to prompts. (Optional) Skips every confirmation, including the one for `max`; only use -y with a node you trust.

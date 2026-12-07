@@ -1165,6 +1165,9 @@ describe('isMaxAmount / interactive validation', () => {
     expect(validate('amount', 'abc')).toEqual(expect.stringContaining('must be a number'))
     expect(validate('amount', '')).toEqual(expect.stringContaining('must be a number'))
   })
+  test.each(['0', '-1', '-0.5', 'Infinity', 'NaN'])('the amount check rejects %s', v => {
+    expect(validate('amount', v)).toEqual(expect.stringContaining('must be a number greater than 0'))
+  })
   test.each(['solana', 'near', 'aptos', 'ton'])('%s rejects max with a clear error', async chain => {
     await expect(
       cliPrompt({ blockchain: chain, amount: 'max', receiver: 'r', sender: 's', privateKey: 'k', network: 'testnet', yes: true })
