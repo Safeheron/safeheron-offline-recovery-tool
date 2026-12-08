@@ -35,7 +35,7 @@ amount     # value is transfer amount, or `max` (Sui only, any case) to send eve
 --rpc, -r         # value is a custom RPC URL. (Optional) Only use a node you trust: the node supplies balances, gas price and token decimals, and the CLI only limits them (see below).
 --memo, -m        # TON memo value. (Optional)
 --decimals        # Sui token decimals, checked against the node (see below). (Optional)
---yes, -y         # automatic yes to prompts. (Optional) Skips every confirmation, including the one for `max`; only use -y with a node you trust.
+--yes, -y         # automatic yes to prompts. (Optional) Skips every confirmation, including the last one before signing (amount and gas, see below); only use -y with a node you trust.
 ```
 
 ### Sui: Coin objects and address balance
@@ -51,7 +51,18 @@ The `sui` command transfers from the sender's whole balance, i.e. Coin objects *
   - With `-y` the token is only sent when the node's decimals agree with a value you vouch for: either `--decimals N` (the value you checked, e.g. from the token's documentation), or the built in list (USDC / USDT on mainnet and testnet, all 6 decimals; see `KNOWN_TOKEN_DECIMALS` in `cli/sui.js` for the coin types). If neither exists the transfer is refused.
   - If the node disagrees with `--decimals` or with the built in list the transfer is refused, with or without `-y`.
   - `max` does not depend on the decimals, so it needs no `--decimals`.
-- Before signing, the CLI builds the transaction and checks what the node returned: the gas budget (at most 0.1 SUI, plus, when the node pays gas with SUI Coin objects, 1000 gas units × gas price for every chosen Coin beyond the first; the node puts all of them, up to 256, into the payment) and price (at most 10000 MIST, about 10× today's reference price, and in practice at most twice the reference price the node reports: min(2 × reference price, 10000); the 10000 cap is fixed in the code, since the reported price comes from the same node), that the sender and the gas owner are your address, that the transaction expires within about an epoch, and that it contains exactly the planned commands, inputs, amounts and the one receiver you gave. Every Coin object the node lists for a token must be a Coin of that token, and a token transfer that only uses Coin objects starts with `0x2::coin::value<token>` on the first one, so the chain itself aborts (only gas is lost) if the node mislabeled a Coin of another token. The checks cover SUI and token transfers; anything unexpected aborts before signing.
+- Before signing, the CLI builds the transaction and checks what the node returned: the gas budget (at most 0.1 SUI, plus, when the node pays gas with SUI Coin objects, 1000 gas units × gas price for every chosen Coin beyond the first; the node puts all of them, up to 256, into the payment) and price (at most 10000 MIST, about 10× today's reference price, and in practice at most twice the reference price the node reports: min(2 × reference price, 10000); the 10000 cap is fixed in the code, since the reported price comes from the same node), that the sender and the gas owner are your address, that the transaction expires within about an epoch and is only valid on the chain of the selected `--network` (chain id fixed in the code; a transaction paying gas from the address balance must carry such a window), and that it contains exactly the planned commands, inputs, amounts and the one receiver you gave. Every Coin object the node lists for a token must be a Coin of that token, and a token transfer that only uses Coin objects starts with `0x2::coin::value<token>` on the first one, so the chain itself aborts (only gas is lost) if the node mislabeled a Coin of another token. The checks cover SUI and token transfers; anything unexpected aborts before signing. The gas budget and price are shown before signing (`Gas: budget … SUI at … MIST per unit`); the fee charged is at most the budget. For Sui the CLI asks only once, after these checks and before anything is signed (SUI or token, fixed amount or `max`); with `-y` the same lines (network, from, to, amount, gas) are printed and nothing is asked:
+
+  ```
+  Network: testnet
+  From:    0x4a30…a1cb
+  To:      0x9d7e…a77e
+  Sending 0.01 SUI
+  Gas: budget 0.002988 SUI at 1000 MIST per unit (the fee charged is at most the budget)
+  Sign and send? (Y/n)
+  ```
+
+  Other chains keep the summary confirmation shown before the transfer starts.
 - If a transfer times out and the result is unknown, look the transaction up in the explorer before retrying.
 
 ### RPC Node Notice

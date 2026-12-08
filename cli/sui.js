@@ -140,6 +140,30 @@ const getClient = (SuiGrpcClient, network, rpc) => {
   return new SuiGrpcClient({ network, baseUrl })
 }
 
+// The last word before signing. Without -y (config.confirm set by the CLI)
+// the user is asked once, with where the transfer goes and what it costs;
+// with -y the same lines are printed instead.
+const confirmOrPrint = async (config, { owner, lines }) => {
+  const all = [
+    `Network: ${config.network}${config.rpc ? ` (RPC ${sanitize(config.rpc, 200)})` : ''}`,
+    `From:    ${owner}`,
+    `To:      ${config.receiver}`,
+    ...lines,
+  ]
+  const asking = !config.yes && typeof config.confirm === 'function'
+  if (!asking) {
+    all.forEach(line => console.log(line))
+    return
+  }
+  if (!(await config.confirm(all.join('\n')))) {
+    throw new Error('Cancelled, nothing was sent.')
+  }
+}
+
+const gasLine = gasData =>
+  `Gas: budget ${formatUnits(BigInt(gasData.budget), SUI_DECIMALS)} SUI ` +
+  `at ${BigInt(gasData.price)} MIST per unit (the fee charged is at most the budget)`
+
 /**
  * Execute a signed transaction and return its digest, failing loudly if the
  * chain reports an execution error instead of printing a receipt for a
@@ -466,6 +490,15 @@ const paymentTooLarge = payment =>
 // A transaction is valid for about one epoch; anything wider is not what the
 // node normally returns.
 const MAX_EXPIRATION_EPOCHS = 2n
+// Chain identifiers (base58 of the genesis checkpoint digest), fixed here and
+// never taken from the node: a ValidDuring window names the chain it is valid
+// on, and a hostile node must not get a testnet transfer signed for mainnet.
+// Checked against fullnode.{mainnet,testnet}.sui.io (getServiceInfo) and the
+// short ids 35834a8a / 4c78adac.
+const SUI_CHAIN_IDS = {
+  mainnet: '4btiuiMPvEENsttpZC7CZ53DruC3MAgfznDbASZ7DR6S',
+  testnet: '69WiPg3DAQiwdxfncX6wYQ2siKwAe6L9BZthQea3JNMD',
+}
 
 const isSuiTypeTag = type => /^0x0*2::sui::SUI$/.test(String(type))
 const isSuiCoinType = type =>
@@ -527,7 +560,7 @@ const referencedInputs = commands => {
  * gas objects are few and not used as inputs, and the transaction expires
  * within a reasonable number of epochs.
  */
-const checkGasAndExpiration = (data, fail, { owner, maxBudget, maxPrice, addressBalancePaysGas }) => {
+const checkGasAndExpiration = (data, fail, { owner, maxBudget, maxPrice, addressBalancePaysGas, network }) => {
   const { gasData } = data
   const { payment } = gasData
   if (!Array.isArray(payment)) fail('the gas payment is missing')
@@ -564,20 +597,36 @@ const checkGasAndExpiration = (data, fail, { owner, maxBudget, maxPrice, address
   if (payment.some(ref => !ref?.objectId || inputIds.has(ref.objectId))) {
     fail('a gas payment object is also used as an input')
   }
+  checkExpiration(data, fail, { network })
+}
+
+// The transaction expires within MAX_EXPIRATION_EPOCHS epochs, on the chain
+// of `network`, so a node can neither widen the window in which the signed
+// bytes can be submitted nor point them at another chain. No expiration is
+// fine when Coin objects pay the gas (their versions stop a replay); when the
+// address balance pays it (no payment objects) the protocol needs a
+// ValidDuring window, so its absence is refused here already.
+const checkExpiration = (data, fail, { network } = {}) => {
   const exp = data.expiration
   const kind = exp?.$kind
-  if (exp != null && kind !== 'None') {
-    const window = exp.ValidDuring || exp.Validity
-    let ok = false
-    if (kind === 'ValidDuring' || kind === 'Validity') {
-      try {
-        const span = BigInt(window.maxEpoch) - BigInt(window.minEpoch)
-        ok = span >= 0n && span <= MAX_EXPIRATION_EPOCHS
-      } catch (e) {
-        ok = false
-      }
-    }
-    if (!ok) fail('unexpected transaction expiration')
+  const payment = data.gasData?.payment
+  const addressBalanceGas = Array.isArray(payment) && payment.length === 0
+  if (exp == null || kind === 'None') {
+    if (addressBalanceGas) fail('a transaction paying gas from the address balance has no ValidDuring expiration')
+    return
+  }
+  if (kind !== 'ValidDuring' && kind !== 'Validity') fail('unexpected transaction expiration')
+  const window = exp.ValidDuring || exp.Validity
+  let span
+  try {
+    span = BigInt(window.maxEpoch) - BigInt(window.minEpoch)
+  } catch (e) {
+    span = -1n
+  }
+  if (span < 0n || span > MAX_EXPIRATION_EPOCHS) fail('unexpected transaction expiration')
+  const chain = SUI_CHAIN_IDS[network]
+  if (!chain || window.chain !== chain) {
+    fail(`the transaction expiration names another chain than ${network}`)
   }
 }
 
@@ -599,12 +648,12 @@ const checkGasAndExpiration = (data, fail, { owner, maxBudget, maxPrice, address
 const verifyPlannedTransfer = (data, opts) => {
   const {
     plan, amount, receiver, owner, maxBudget, maxPrice,
-    label, isTypeTag, isCoinType, addressBalancePaysGas,
+    label, isTypeTag, isCoinType, addressBalancePaysGas, network,
   } = opts
   const fail = why => {
     throw new Error(`Refusing to sign the ${label} transfer: ${why}`)
   }
-  checkGasAndExpiration(data, fail, { owner, maxBudget, maxPrice, addressBalancePaysGas })
+  checkGasAndExpiration(data, fail, { owner, maxBudget, maxPrice, addressBalancePaysGas, network })
 
   // Inputs: only the kinds the planned transfer uses, each one used.
   if (
@@ -861,16 +910,17 @@ const checkGasCoinBudget = (data, owner, maxPrice = MAX_SUI_GAS_PRICE) => {
 
 /**
  * Re-check a gas coin transfer before it is signed: gas (checkGasCoinBudget),
- * then the commands and inputs, exactly and nothing else:
+ * the expiration (checkExpiration), then the commands and inputs, exactly and nothing else:
  *     SplitCoins(GasCoin, [amount]) ; TransferObjects([split result], receiver)
  * with two Pure inputs, the amount and the receiver, both used. verifyPlanned
  * Transfer cannot be reused: it refuses the gas coin by design.
  */
-const verifyGasCoinTransfer = (data, { owner, amount, receiver, maxPrice }) => {
+const verifyGasCoinTransfer = (data, { owner, amount, receiver, maxPrice, network }) => {
   checkGasCoinBudget(data, owner, maxPrice)
   const fail = why => {
     throw new Error(`Refusing to sign the SUI transfer: ${why}; nothing was sent.`)
   }
+  checkExpiration(data, fail, { network })
   const cmds = data.commands
   if (!Array.isArray(cmds) || cmds.length !== 2) fail('unexpected commands')
   const [split, send] = cmds
@@ -924,15 +974,14 @@ const transfer = async config => {
         'Enter the amount instead of max.'
     )
   }
-  // For `max` the amount is only known now: show it, and let the caller (the
-  // CLI) ask for a last confirmation before anything is signed.
-  const announceMax = async (value, how) => {
-    if (!isMax) return
-    const line = `Max: sending ${formatUnits(value, SUI_DECIMALS)} SUI = ${value} MIST (${how})`
-    console.log(line)
-    if (typeof config.confirm === 'function' && !(await config.confirm(line))) {
-      throw new Error('Cancelled, nothing was sent.')
-    }
+  // The gas (and, for `max`, the amount) is only known once the node has
+  // built the transaction: show it, and let the caller (the CLI, without -y)
+  // ask for a last confirmation before anything is signed.
+  const confirmSend = async (value, how, gasData) => {
+    const amountLine = isMax
+      ? `Max: sending ${formatUnits(value, SUI_DECIMALS)} SUI = ${value} MIST (${how})`
+      : `Sending ${formatUnits(value, SUI_DECIMALS)} SUI`
+    await confirmOrPrint(config, { owner, lines: [amountLine, gasLine(gasData)] })
   }
   const report = digest =>
     logReceipt('SUI', `https://suiscan.xyz/${network}/tx/${digest}`)
@@ -956,12 +1005,13 @@ const transfer = async config => {
         throw withGasHint(err, funds)
       }
       const data = tx.getData()
-      verifyGasCoinTransfer(data, { owner, amount: value, receiver, maxPrice })
-      return { bytes: built, budget: BigInt(data.gasData.budget) }
+      verifyGasCoinTransfer(data, { owner, amount: value, receiver, maxPrice, network })
+      return { bytes: built, budget: BigInt(data.gasData.budget), gasData: data.gasData }
     }
     let bytes
+    let gasData
     if (!isMax) {
-      ({ bytes } = await buildWith(bigIntAmount))
+      ({ bytes, gasData } = await buildWith(bigIntAmount))
     } else {
       // The budget does not depend on the amount: learn it from a 1 MIST
       // build, send spendable - budget, and start over if the real build asks
@@ -981,7 +1031,7 @@ const transfer = async config => {
         // eslint-disable-next-line no-await-in-loop
         const built = await buildWith(bigIntAmount)
         if (built.budget <= budget) {
-          ({ bytes } = built)
+          ({ bytes, gasData } = built)
         } else {
           budget = built.budget
         }
@@ -991,8 +1041,12 @@ const transfer = async config => {
           `The gas budget kept changing after ${MAX_GAS_ATTEMPTS} attempts; nothing was sent.`
         )
       }
-      await announceMax(bigIntAmount, 'Coin objects minus the gas budget, gas paid by the gas coin')
     }
+    await confirmSend(
+      bigIntAmount,
+      'Coin objects minus the gas budget, gas paid by the gas coin',
+      gasData
+    )
     let digest
     try {
       digest = await executeAndVerify(client, bytes, signer)
@@ -1094,11 +1148,13 @@ const transfer = async config => {
           owner,
           maxBudget: gasBudget,
           maxPrice,
+          network,
         })
         // eslint-disable-next-line no-await-in-loop
-        await announceMax(
+        await confirmSend(
           bigIntAmount,
-          'address balance + Coin objects minus the gas budget'
+          'address balance + Coin objects minus the gas budget',
+          data.gasData
         )
         console.log(
           `Sending ${formatUnits(bigIntAmount, SUI_DECIMALS)} SUI (${plan.kind}): ` +
@@ -1107,10 +1163,7 @@ const transfer = async config => {
               ? ` + ${plan.coins.length} Coin object(s), ` +
                 `${formatUnits(plan.remainder, SUI_DECIMALS)} SUI stays in the Coin`
               : ', no Coin object touched'
-            }; gas paid from the address balance, budget ${formatUnits(
-              BigInt(data.gasData.budget),
-              SUI_DECIMALS
-            )} SUI`
+            }; gas paid from the address balance`
         )
         let digest
         try {
@@ -1288,32 +1341,24 @@ const ftTransfer = async config => {
     `Sending ${isMax ? formatUnits(bigIntAmount, decimals) : sanitize(amount)} ${symbol} = ` +
     `${bigIntAmount} base units ` +
     `(decimals = ${decimals}, coinType = ${sanitize(ftoken, 200)})`
-  console.log(isMax ? `Max: ${sendingLine}` : sendingLine)
-  if (isMax) {
-    // The amount is the balance, whatever the decimals are.
-    if (typeof config.confirm === 'function' && !(await config.confirm(`Max: ${sendingLine}`))) {
-      throw new Error('Cancelled, nothing was sent.')
-    }
-  } else {
-    // The number of base units comes from decimals that only the node vouches
-    // for, unless --decimals or the built in list agree with it. With -y
-    // nobody would see the line, so an unvouched token is refused; without -y
-    // the user is always asked, with the base units on screen.
-    if (trustedDecimals === null && (config.yes || typeof config.confirm !== 'function')) {
-      throw new Error(
-        `Refusing to send: the token decimals (${decimals}) come only from the node. ` +
-          `Pass --decimals ${decimals} (after checking them), or use the interactive confirmation; nothing was sent.`
-      )
-    }
-    if (!config.yes && typeof config.confirm === 'function') {
-      const why =
-        trustedDecimals === null
-          ? `The decimals (${decimals}) come from the node and are not a known value; pass --decimals ${decimals} once you have checked them.`
-          : `The decimals (${decimals}) agree with ${trustedDecimals === 'flag' ? '--decimals' : 'the built in token list'}.`
-      if (!(await config.confirm(`${sendingLine}\n${why}`))) {
-        throw new Error('Cancelled, nothing was sent.')
-      }
-    }
+  const shownLine = isMax ? `Max: ${sendingLine}` : sendingLine
+  // For `max` the amount is the balance, whatever the decimals are. Otherwise
+  // the number of base units comes from decimals that only the node vouches
+  // for, unless --decimals or the built in list agree with it. With -y nobody
+  // would see the line, so an unvouched token is refused; without -y the user
+  // is always asked (below, with the gas), with the base units on screen.
+  if (!isMax && trustedDecimals === null && (config.yes || typeof config.confirm !== 'function')) {
+    throw new Error(
+      `Refusing to send: the token decimals (${decimals}) come only from the node. ` +
+        `Pass --decimals ${decimals} (after checking them), or use the interactive confirmation; nothing was sent.`
+    )
+  }
+  let why = ''
+  if (!isMax) {
+    why =
+      trustedDecimals === null
+        ? `The decimals (${decimals}) come from the node and are not a known value; pass --decimals ${decimals} once you have checked them.`
+        : `The decimals (${decimals}) agree with ${trustedDecimals === 'flag' ? '--decimals' : 'the built in token list'}.`
   }
   const tx = new Transaction()
   tx.setSender(owner)
@@ -1335,6 +1380,11 @@ const ftTransfer = async config => {
     owner,
     ftoken,
     normalizeStructTag,
+    network,
+  })
+  await confirmOrPrint(config, {
+    owner,
+    lines: [shownLine, why, gasLine(tx.getData().gasData)].filter(Boolean),
   })
   const digest = await executeAndVerify(client, bytes, signer)
   const explorer = `https://suiscan.xyz/${network}/tx/${digest}`
@@ -1398,6 +1448,7 @@ module.exports = {
   verifyGasCoinTransfer,
   readMaxGasPrice,
   MAX_SUI_GAS_PRICE,
+  SUI_CHAIN_IDS,
   verifyTokenTransfer,
   checkNodeDecimals,
   KNOWN_TOKEN_DECIMALS,

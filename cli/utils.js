@@ -10,7 +10,7 @@ const MAX_ONLY_SUI = 'max is only supported for Sui'
 const parseAmount = (amount, coinDecimals) => new BigNumber(amount).shiftedBy(coinDecimals).integerValue()
 
 const logReceipt = (blockchain, explorer) => {
-  console.log('A transactions has been successfully sent!')
+  console.log('The transaction has been sent successfully!')
   console.log(
     '--------------------------------------------------------------------------------------------'
   )

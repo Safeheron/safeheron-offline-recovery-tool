@@ -7,7 +7,7 @@
 import { afterEach, beforeEach, describe, expect, jest, test } from '@jest/globals'
 
 import {
-  verifyTokenTransfer,
+  verifyTokenTransfer as rawVerifyTokenTransfer,
   checkNodeDecimals,
   KNOWN_TOKEN_DECIMALS,
   toBaseUnits,
@@ -18,8 +18,9 @@ import {
   planSuiFunding,
   maxSuiAmount,
   buildSuiTransfer,
-  verifySuiTransfer,
-  verifyGasCoinTransfer,
+  verifySuiTransfer as rawVerifySuiTransfer,
+  verifyGasCoinTransfer as rawVerifyGasCoinTransfer,
+  SUI_CHAIN_IDS,
   readMaxGasPrice,
   MAX_SUI_GAS_PRICE,
   selectCoins,
@@ -32,6 +33,13 @@ import {
 } from '../sui'
 import { isMaxAmount, MAX_ONLY_SUI } from '../utils'
 import { validate, prompt as cliPrompt } from '../index'
+
+// The verify functions are called directly with testnet data below;
+// transfer() / ftTransfer() pass the network themselves.
+const onTestnet = fn => (data, opts) => fn(data, { network: 'testnet', ...opts })
+const verifySuiTransfer = onTestnet(rawVerifySuiTransfer)
+const verifyTokenTransfer = onTestnet(rawVerifyTokenTransfer)
+const verifyGasCoinTransfer = onTestnet(rawVerifyGasCoinTransfer)
 
 const RECEIVER =
   '0x7921a7993ed2b9ed37359cb11e74af7e9422ffb2b2b580dc07e840c5578f3924'
@@ -303,7 +311,7 @@ const VALID_DURING = {
     maxEpoch: '1307',
     minTimestamp: null,
     maxTimestamp: null,
-    chain: '4btiuiMPvEENsttpZC7CZ53DruC3MAgfznDbASZ7DR6S',
+    chain: '69WiPg3DAQiwdxfncX6wYQ2siKwAe6L9BZthQea3JNMD', // testnet
     nonce: 3141592653,
   },
 }
@@ -562,6 +570,7 @@ describe('buildSuiTransfer / verifySuiTransfer', () => {
     const data = tx.getData()
     data.gasData.owner = data.sender
     data.gasData.payment = []
+    data.expiration = VALID_DURING
     data.gasData.budget = '2988000'
     data.gasData.price = '1000'
     return data
@@ -627,6 +636,7 @@ describe('buildSuiTransfer / verifySuiTransfer', () => {
     tx.transferObjects([c], RECEIVER)
     const data = tx.getData()
     data.gasData.payment = []
+    data.expiration = VALID_DURING
     data.gasData.budget = '2988000'
     data.gasData.price = '1000'
     expect(() => verifySuiTransfer(data, { plan: { kind: 'N2', withdraw: 1n, coins: [], remainder: 1n }, amount: 100n, receiver: RECEIVER })).toThrow('gas coin')
@@ -650,6 +660,7 @@ describe('verifySuiTransfer rejects anything but the planned transaction', () =>
     buildSuiTransfer(tx, { plan: plans[key], amount: amounts[key], receiver: RECEIVER })
     const data = JSON.parse(JSON.stringify(tx.getData()))
     data.gasData = { payment: [], budget: '50', price: '1000', owner: OWNER }
+    data.expiration = VALID_DURING
     return data
   }
   const opts = key => ({ plan: plans[key], amount: amounts[key], receiver: RECEIVER, owner: OWNER, maxBudget: 50n, maxPrice: 2000n })
@@ -915,6 +926,7 @@ describe('transfer orchestration (SUI)', () => {
     tx.transferObjects([part], RECEIVER)
     const data = JSON.parse(JSON.stringify(tx.getData()))
     data.gasData = { payment: [], budget: '3000000', price: '1000', owner }
+    data.expiration = VALID_DURING
     const plan = { kind: 'N2', withdraw: 0n, coins: [usdc], remainder: 4000000000n }
     expect(() => verifySuiTransfer(data, { plan, amount: 1000000000n, receiver: RECEIVER, owner, maxBudget: 3000000n, maxPrice: 2000n }))
       .toThrow('address balance redeem is required')
@@ -930,6 +942,7 @@ describe('transfer orchestration (SUI)', () => {
     buildSuiTransfer(tx, { plan, amount: 1000000000n, receiver: RECEIVER })
     const data = JSON.parse(JSON.stringify(tx.getData()))
     data.gasData = { payment: [], budget: '3000000', price: '1000', owner }
+    data.expiration = VALID_DURING
     expect(() => verifySuiTransfer(data, { plan, amount: 1000000000n, receiver: RECEIVER, owner, maxBudget: 3000000n, maxPrice: 2000n }))
       .toThrow('not a Coin<SUI>')
   })
@@ -1353,7 +1366,7 @@ describe('transfer max (SUI)', () => {
     expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
   })
 
-  test('the confirm callback is asked once even when the budget is retried, and not for a fixed amount', async () => {
+  test('the confirm callback is asked once even when the budget is retried, and for a fixed amount too (X1-003)', async () => {
     const coins = [coin(1, 400000000), coin(2, 300000000)]
     const budget = data => (data.commands.some(c => c.MergeCoins) ? G + 1000n : G)
     const client = fakeClient({ balance: bal(1200000000, 700000000, 500000000), coins, node: { ab: 500000000n, budget, spareCoins: 2 } })
@@ -1363,7 +1376,18 @@ describe('transfer max (SUI)', () => {
     const fixed = fakeClient({ balance: bal(1000000000, 0, 1000000000), node: { ab: 1000000000n } })
     const confirm2 = jest.fn(async () => true)
     await run(fixed, { confirm: confirm2 }, '0.1')
-    expect(confirm2).not.toHaveBeenCalled()
+    expect(confirm2).toHaveBeenCalledTimes(1)
+    expect(confirm2.mock.calls[0][0]).toMatch(/^Network: testnet\nFrom: +0x[0-9a-f]{64}\nTo: +0x[0-9a-f]{64}\nSending 0\.1 SUI\nGas: budget /)
+    const declined = fakeClient({ balance: bal(1000000000, 0, 1000000000), node: { ab: 1000000000n } })
+    await expect(run(declined, { confirm: async () => false }, '0.1')).rejects.toThrow('Cancelled')
+    expect(declined.executed).toHaveLength(0)
+    const yes = fakeClient({ balance: bal(1000000000, 0, 1000000000), node: { ab: 1000000000n } })
+    const confirm3 = jest.fn(async () => true)
+    await run(yes, { confirm: confirm3, yes: true }, '0.1')
+    expect(confirm3).not.toHaveBeenCalled()
+    expect(yes.executed).toHaveLength(1)
+    // -y prints what it would have asked
+    expect(printed()).toMatch(/Network: testnet\nFrom: +0x[0-9a-f]{64}\nTo: +0x[0-9a-f]{64}\nSending 0\.1 SUI\nGas: budget /)
   })
 
   test('a non-max amount is unchanged by the max code (still validated)', async () => {
@@ -1490,21 +1514,25 @@ describe('interactive path and action layer', () => {
   })
 
   test('action: without -y a max transfer gets a confirm that asks inquirer', async () => {
-    const answers = [{}, { ok: true }, { ok: false }]
+    // Sui has no first confirmation: the questions, then the one before signing
+    const answers = [{}, { ok: false }]
     const prompts = jest.spyOn(inquirer, 'prompt').mockImplementation(async () => answers.shift())
     const t = jest.spyOn(sui, 'transfer').mockImplementation(async config => {
       expect(await config.confirm('Max: sending 1 SUI = 1000000000 MIST')).toBe(false)
     })
     await action('sui', undefined, RECEIVER, 'MAX', { privateKey: KEY, network: 'testnet', ftoken: undefined })
     expect(t.mock.calls[0][0].confirm).toEqual(expect.any(Function))
-    expect(prompts.mock.calls[2][0][0].message).toContain('Max: sending 1 SUI = 1000000000 MIST')
+    expect(prompts).toHaveBeenCalledTimes(2)
+    expect(prompts.mock.calls[1][0][0].message).toContain('Max: sending 1 SUI = 1000000000 MIST')
   })
 
-  test('action: a fixed amount never gets confirm', async () => {
+  test('action: a fixed amount gets confirm without -y, not with -y (X1-003)', async () => {
     jest.spyOn(inquirer, 'prompt').mockImplementation(async () => ({ ok: true }))
     const t = jest.spyOn(sui, 'transfer').mockResolvedValue(undefined)
     await action('sui', undefined, RECEIVER, '1', { privateKey: KEY, network: 'testnet', ftoken: undefined })
-    expect(t.mock.calls[0][0].confirm).toBeUndefined()
+    expect(typeof t.mock.calls[0][0].confirm).toBe('function')
+    await action('sui', undefined, RECEIVER, '1', { privateKey: KEY, network: 'testnet', ftoken: undefined, yes: true })
+    expect(t.mock.calls[1][0].confirm).toBeUndefined()
   })
 
   test('action: a failed or cancelled transfer sets a non-zero exit code', async () => {
@@ -1522,11 +1550,19 @@ describe('interactive path and action layer', () => {
     expect(process.exitCode).toBe(1)
   })
 
-  test('declining the first confirmation exits non-zero', async () => {
+  test('declining the first confirmation exits non-zero (other chains)', async () => {
     jest.spyOn(inquirer, 'prompt').mockImplementation(async () => ({ ok: false }))
     const exit = jest.spyOn(process, 'exit').mockImplementation(code => { throw new Error(`exit ${code}`) })
-    await expect(cliPrompt({ blockchain: 'sui', ...base, amount: '1', ftoken: 'x' })).rejects.toThrow('exit 1')
+    await expect(cliPrompt({ blockchain: 'solana', ...base, amount: '1', ftoken: 'x' })).rejects.toThrow('exit 1')
     expect(exit).toHaveBeenCalledWith(1)
+    warn.mockRestore()
+  })
+
+  test('Sui has no first confirmation: it asks once, before signing', async () => {
+    const prompts = jest.spyOn(inquirer, 'prompt').mockImplementation(async () => ({ ok: false }))
+    const result = await cliPrompt({ blockchain: 'sui', ...base, amount: '1', ftoken: 'x' })
+    expect(result.blockchain).toBe('sui')
+    expect(prompts.mock.calls.some(c => String(c[0][0]?.message).includes('Please confirm'))).toBe(false)
     warn.mockRestore()
   })
 })
@@ -1601,8 +1637,11 @@ describe('ftTransfer verifies what it signs (M-001, X1-002, X1-005)', () => {
   test.each([
     ['no expiration', null],
     ['None', { $kind: 'None', None: true }],
-    ['a one epoch window', { $kind: 'ValidDuring', ValidDuring: { ...VALID_DURING.ValidDuring, minEpoch: '1306', maxEpoch: '1307' } }],
-  ])('X1-005: %s is accepted', async (_n, exp) => {
+  ])('X1-002 (third audit): %s is refused when the address balance pays gas', async (_n, exp) => {
+    await refused({ tamper: d => { d.expiration = exp } }, 'no ValidDuring expiration')
+  })
+  test('X1-005: a one epoch window is accepted', async () => {
+    const exp = { $kind: 'ValidDuring', ValidDuring: { ...VALID_DURING.ValidDuring, minEpoch: '1306', maxEpoch: '1307' } }
     const client = fakeClient({ balance: bal(1000000, 0, 1000000), node: { ab: 1000000000000n, tamper: d => { d.expiration = exp } } })
     await run(client)
     expect(client.executed).toHaveLength(1)
@@ -1907,6 +1946,7 @@ describe('SUI verify: gas owner, expiration, unused inputs (X1-005)', () => {
     buildSuiTransfer(tx, { plan, amount: 500n, receiver: RECEIVER })
     const data = JSON.parse(JSON.stringify(tx.getData()))
     data.gasData = { payment: [], budget: '50', price: '1000', owner: OWNER }
+    data.expiration = VALID_DURING
     return data
   }
   const o = { plan, amount: 500n, receiver: RECEIVER, owner: OWNER, maxBudget: 50n, maxPrice: 2000n }
@@ -1918,23 +1958,33 @@ describe('SUI verify: gas owner, expiration, unused inputs (X1-005)', () => {
       expect(() => verifySuiTransfer(data, o)).toThrow('sender or gas owner')
     }
   })
-  test('expiration: None / null / a one epoch window pass; wide windows and other kinds fail', async () => {
-    for (const [exp, ok] of [
-      [null, true],
-      [{ $kind: 'None', None: true }, true],
-      [{ $kind: 'ValidDuring', ValidDuring: { minEpoch: '10', maxEpoch: '11' } }, true],
-      [{ $kind: 'Validity', Validity: { minEpoch: '1306', maxEpoch: '1307' } }, true],
-      [{ $kind: 'Validity', Validity: { minEpoch: '1', maxEpoch: '1307' } }, false],
-      [{ $kind: 'ValidDuring', ValidDuring: { minEpoch: '10', maxEpoch: '13' } }, false],
-      [{ $kind: 'ValidDuring', ValidDuring: { minEpoch: '11', maxEpoch: '10' } }, false],
-      [{ $kind: 'Epoch', Epoch: '10' }, false],
+  test('expiration: a short window on this chain passes; no window, wide windows, other kinds and other chains fail', async () => {
+    const TESTNET = SUI_CHAIN_IDS.testnet
+    for (const [exp, error] of [
+      [null, 'no ValidDuring expiration'],
+      [{ $kind: 'None', None: true }, 'no ValidDuring expiration'],
+      [{ $kind: 'ValidDuring', ValidDuring: { minEpoch: '10', maxEpoch: '11', chain: TESTNET } }, null],
+      [{ $kind: 'Validity', Validity: { minEpoch: '1306', maxEpoch: '1307', chain: TESTNET } }, null],
+      [{ $kind: 'ValidDuring', ValidDuring: { minEpoch: '10', maxEpoch: '11', chain: SUI_CHAIN_IDS.mainnet } }, 'another chain'],
+      [{ $kind: 'ValidDuring', ValidDuring: { minEpoch: '10', maxEpoch: '11' } }, 'another chain'],
+      [{ $kind: 'Validity', Validity: { minEpoch: '1', maxEpoch: '1307', chain: TESTNET } }, 'expiration'],
+      [{ $kind: 'ValidDuring', ValidDuring: { minEpoch: '10', maxEpoch: '13', chain: TESTNET } }, 'expiration'],
+      [{ $kind: 'ValidDuring', ValidDuring: { minEpoch: '11', maxEpoch: '10', chain: TESTNET } }, 'expiration'],
+      [{ $kind: 'Epoch', Epoch: '10' }, 'expiration'],
     ]) {
       // eslint-disable-next-line no-await-in-loop
       const data = await built()
       data.expiration = exp
-      if (ok) expect(() => verifySuiTransfer(data, o)).not.toThrow()
-      else expect(() => verifySuiTransfer(data, o)).toThrow('expiration')
+      if (error === null) expect(() => verifySuiTransfer(data, o)).not.toThrow()
+      else expect(() => verifySuiTransfer(data, o)).toThrow(error)
     }
+  })
+  test('the chain is checked against the network, not against the node', async () => {
+    const data = await built()
+    data.expiration = VALID_DURING // testnet
+    expect(() => rawVerifySuiTransfer(data, { ...o, network: 'testnet' })).not.toThrow()
+    expect(() => rawVerifySuiTransfer(data, { ...o, network: 'mainnet' })).toThrow('another chain than mainnet')
+    expect(() => rawVerifySuiTransfer(data, o)).toThrow('another chain')
   })
   test('an extra Pure input is refused', async () => {
     const data = await built()
@@ -2030,6 +2080,7 @@ describe('review fixes: gas Coin allowance, T3 type check, always confirm', () =
         buildTokenTransfer(tx, { plan, amount: 100n, receiver: RECEIVER, ftoken: USDT })
         const data = JSON.parse(JSON.stringify(tx.getData()))
         data.gasData = { payment, budget, price, owner: OWNER }
+        if (payment.length === 0) data.expiration = VALID_DURING
         return () => verifyTokenTransfer(data, { plan, amount: 100n, receiver: RECEIVER, owner: OWNER, ftoken: USDT, normalizeStructTag })
       }
       test('256 Coins + 1 reservation (version 0) pass; the reservation is not counted as a Coin', async () => {
@@ -2076,6 +2127,7 @@ describe('review fixes: gas Coin allowance, T3 type check, always confirm', () =
         buildTokenTransfer(tx, { plan, amount: 500n, receiver: RECEIVER, ftoken: USDT })
         const data = JSON.parse(JSON.stringify(tx.getData()))
         data.gasData = { payment: [], budget: '3000000', price: '1000', owner: OWNER }
+        data.expiration = VALID_DURING
         return { data, o: { plan, amount: 500n, receiver: RECEIVER, owner: OWNER, ftoken: USDT, normalizeStructTag } }
       }
       test('as built passes', async () => {
@@ -2229,6 +2281,85 @@ describe('second audit: X1-001 gas price cap, X1-005, X1-006, M-001', () => {
       const bad = paths[name]({ price: '10001' }, null)
       await expect(bad.run()).rejects.toThrow(/price/)
       expect(bad.client.signAndExecuteTransaction).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('X1-001: the gas is printed before signing', () => {
+    test.each(Object.keys(paths))('%s path', async name => {
+      const gasLog = jest.spyOn(console, 'log').mockImplementation(() => undefined)
+      try {
+        const { client, run } = paths[name]({})
+        client.signAndExecuteTransaction.mockImplementation(async () => {
+          // printed before the transaction is signed
+          expect(gasLog.mock.calls.flat().join('\n')).toMatch(/Gas: budget \d+(\.\d+)? SUI at \d+ MIST per unit/)
+          return { $kind: 'Transaction', Transaction: { digest: DIGEST_OK } }
+        })
+        await run()
+        expect(client.signAndExecuteTransaction).toHaveBeenCalledTimes(1)
+      } finally {
+        gasLog.mockRestore()
+      }
+    })
+  })
+
+  describe('X1-003: without -y every transfer is confirmed with the gas', () => {
+    const runWith = (name, client, opts) =>
+      name === 'token'
+        ? ftTransfer({ amount: '0.4', receiver: RECEIVER, network: 'testnet', privateKey: KEY, ftoken: USDT, client, ...opts })
+        : transfer({ amount: '1', receiver: RECEIVER, network: 'testnet', privateKey: KEY, client, ...opts })
+    test.each(Object.keys(paths))('%s path: asked with the gas, declining signs nothing', async name => {
+      const ok = paths[name]({})
+      const confirm = jest.fn(async () => true)
+      await runWith(name, ok.client, { confirm })
+      expect(confirm).toHaveBeenCalledTimes(1)
+      expect(confirm.mock.calls[0][0]).toMatch(/Gas: budget \d+(\.\d+)? SUI at \d+ MIST per unit/)
+      expect(ok.client.signAndExecuteTransaction).toHaveBeenCalledTimes(1)
+      const no = paths[name]({})
+      await expect(runWith(name, no.client, { confirm: async () => false })).rejects.toThrow('Cancelled')
+      expect(no.client.signAndExecuteTransaction).not.toHaveBeenCalled()
+    })
+    test.each(Object.keys(paths))('%s path: the confirmation is not printed a second time', async name => {
+      const quiet = jest.spyOn(console, 'log').mockImplementation(() => undefined)
+      try {
+        const { client } = paths[name]({})
+        const confirm = jest.fn(async () => true)
+        await runWith(name, client, { confirm })
+        expect(confirm.mock.calls[0][0]).toMatch(/^Network: testnet\nFrom: .*\nTo: .*\n/)
+        const out = quiet.mock.calls.map(c => c.join(' ')).join('\n')
+        expect(out).not.toContain('Gas: budget')
+        expect(out).not.toMatch(/base units|^Max:/m)
+      } finally {
+        quiet.mockRestore()
+      }
+    })
+  })
+
+  describe('X1-002 (third audit): a window for another chain is refused before signing', () => {
+    const mainnetWindow = { ...VALID_DURING, ValidDuring: { ...VALID_DURING.ValidDuring, chain: SUI_CHAIN_IDS.mainnet } }
+    test.each(Object.keys(paths))('%s path', async name => {
+      const { client, run } = paths[name]({ tamper: d => { d.expiration = mainnetWindow } })
+      await expect(run()).rejects.toThrow('another chain than testnet')
+      expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('M-002: the gas coin path checks the expiration too', () => {
+    test.each([
+      ['an expiration of many epochs', { $kind: 'ValidDuring', ValidDuring: { ...VALID_DURING.ValidDuring, minEpoch: '1', maxEpoch: '900' } }],
+      ['an epoch expiration', { $kind: 'Epoch', Epoch: '5' }],
+    ])('%s is refused before signing', async (_n, exp) => {
+      const { client, run } = paths['SUI gas coin']({ tamper: d => { d.expiration = exp } })
+      await expect(run()).rejects.toThrow('unexpected transaction expiration')
+      expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
+    })
+    test.each([
+      ['no expiration', null],
+      ['None', { $kind: 'None', None: true }],
+      ['a one epoch window', { $kind: 'ValidDuring', ValidDuring: { ...VALID_DURING.ValidDuring, minEpoch: '1306', maxEpoch: '1307' } }],
+    ])('%s is accepted', async (_n, exp) => {
+      const { client, run } = paths['SUI gas coin']({ tamper: d => { d.expiration = exp } })
+      await run()
+      expect(client.signAndExecuteTransaction).toHaveBeenCalledTimes(1)
     })
   })
 

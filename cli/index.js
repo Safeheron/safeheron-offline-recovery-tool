@@ -176,7 +176,10 @@ const prompt = async config => {
     ...answers,
   }
 
-  if (!config.yes) {
+  // Sui asks once, just before signing, with the sender, the gas and (for
+  // max) the exact amount (see cli/sui.js); asking here as well would only
+  // ask twice.
+  if (!config.yes && blockchain !== 'sui') {
     const confirmMsg = `Please confirm the transfer information
   blockchain: ${result.blockchain}
   ${chain.needsSender ? `sender:     ${result.sender}\n  ` : ''}receiver:   ${
@@ -226,10 +229,11 @@ const action = async (blockchain, sender, receiver, amount, options) => {
   }
   const ins = ora('transfer in progress\n')
   ins.start()
-  if ((isMaxAmount(config.amount) || config.ftoken) && !config.yes) {
-    // The real amount of a `max` transfer is only known once the balance and
-    // the gas have been looked up, and the decimals of a token come from the
-    // node: ask again, with the numbers, before signing.
+  if (!config.yes) {
+    // The gas (and the real amount of a `max` transfer) is only known once the
+    // node has built the transaction, and the decimals of a token come from
+    // the node: Sui asks here, once, with the numbers, before signing (other
+    // chains do not use it).
     config.confirm = async message => {
       ins.stop()
       const { ok } = await inquirer.prompt([
