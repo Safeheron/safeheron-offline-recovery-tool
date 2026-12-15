@@ -1258,6 +1258,62 @@ describe('transfer max (SUI)', () => {
     expect(client.executed).toHaveLength(1)
   })
 
+  test('N2 with the real shape cheaper than the probe: recomputed, the screen shows the real budget as the reserve', async () => {
+    const coins = [coin(1, 400000000), coin(2, 300000000)]
+    const budget = data => (data.commands.some(c => c.MergeCoins) ? G - 1000n : G)
+    const client = fakeClient({ balance: bal(1200000000, 700000000, 500000000), coins, node: { ab: 500000000n, budget } })
+    const confirm = jest.fn(async () => true)
+    await run(client, { confirm })
+    const data = await txDataOf(client.executed[0])
+    expect(data.gasData.budget).toBe(String(G - 1000n))
+    expect(withdrawnOf(data)).toEqual([500000000n - (G - 1000n)])
+    expect(splitOf(data)).toBe(1200000000n - (G - 1000n))
+    expect(client.executed).toHaveLength(1)
+    const shown = confirm.mock.calls[0][0]
+    expect(shown).toContain(`= ${splitOf(data)} MIST (address balance + Coin objects minus the gas budget)`)
+    expect(shown).toContain('Gas: budget 0.002987')
+    expect(shown).not.toContain('Reserved for gas')
+    // total in = amount + budget exactly: nothing extra is held back
+    expect(splitOf(data) + BigInt(data.gasData.budget)).toBe(1200000000n)
+  })
+
+  test('N2, the budget never settles but stays below the reserve: the last build is sent and the screen shows the reserve', async () => {
+    const coins = [coin(1, 400000000), coin(2, 300000000)]
+    let n = 0n
+    const budget = data => {
+      if (!data.commands.some(c => c.MergeCoins)) return G
+      n += 1n
+      return G - 1000n * n
+    }
+    const client = fakeClient({ balance: bal(1200000000, 700000000, 500000000), coins, node: { ab: 500000000n, budget } })
+    const confirm = jest.fn(async () => true)
+    await run(client, { confirm })
+    expect(client.executed).toHaveLength(1)
+    const data = await txDataOf(client.executed[0])
+    const reserved = G - 2000n
+    expect(data.gasData.budget).toBe(String(G - 3000n))
+    expect(splitOf(data)).toBe(1200000000n - reserved)
+    const shown = confirm.mock.calls[0][0]
+    expect(shown).toContain(`= ${splitOf(data)} MIST (address balance + Coin objects minus 0.002986 SUI reserved for gas)`)
+    expect(shown).not.toContain('minus the gas budget')
+    expect(shown).toContain('Gas: budget 0.002985')
+    expect(shown).toContain('Reserved for gas: 0.002986 SUI held back, the gas budget is 0.002985 SUI; after the fee at least 0.000001 SUI stays at the source address.')
+    expect(printed()).toContain('Sending')
+  })
+
+  test('N2, the budget keeps growing: nothing is sent (max)', async () => {
+    const coins = [coin(1, 400000000), coin(2, 300000000)]
+    let n = 0n
+    const budget = data => {
+      if (!data.commands.some(c => c.MergeCoins)) return G
+      n += 1n
+      return G + 1000n * n
+    }
+    const client = fakeClient({ balance: bal(1200000000, 700000000, 500000000), coins, node: { ab: 500000000n, budget } })
+    await expect(run(client)).rejects.toThrow('nothing was sent')
+    expect(client.signAndExecuteTransaction).not.toHaveBeenCalled()
+  })
+
   test('N3 (address balance below gas): gas coin path sends total - budget', async () => {
     const coins = [coin(1, 100000000)]
     const client = fakeClient({ balance: bal(101000000, 100000000, 1000000), coins, node: { ab: 1000000n } })
@@ -1320,12 +1376,43 @@ describe('transfer max (SUI)', () => {
     expect(u64Of(data, data.commands[0].SplitCoins.amounts[0])).toBe(3000000000n - G - 4000n)
   })
 
-  test('gas coin path: amount + budget never exceeds the balance (budget <= probe)', async () => {
+  test('gas coin path: a budget smaller than the probe is recomputed, the screen shows the real budget as the reserve', async () => {
     const budget = data => (u64Of(data, data.commands[0].SplitCoins.amounts[0]) === 1n ? G : G - 1000n)
     const client = fakeClient({ balance: bal(3000000000, 3000000000, 0), coins: [coin(1, 3000000000)], node: { ab: 0n, budget } })
-    await run(client)
+    const confirm = jest.fn(async () => true)
+    await run(client, { confirm })
+    expect(client.executed).toHaveLength(1)
     const data = await txDataOf(client.executed[0])
-    expect(u64Of(data, data.commands[0].SplitCoins.amounts[0]) + BigInt(data.gasData.budget)).toBeLessThanOrEqual(3000000000n)
+    const sent = u64Of(data, data.commands[0].SplitCoins.amounts[0])
+    expect(data.gasData.budget).toBe(String(G - 1000n))
+    expect(sent).toBe(3000000000n - (G - 1000n))
+    expect(sent + BigInt(data.gasData.budget)).toBe(3000000000n)
+    const shown = confirm.mock.calls[0][0]
+    expect(shown).toContain(`= ${sent} MIST (Coin objects minus the gas budget, gas paid by the gas coin)`)
+    expect(shown).toContain('Gas: budget 0.002987')
+    expect(shown).not.toContain('Reserved for gas')
+  })
+
+  test('gas coin path: the budget never settles but stays below the reserve: the last build is sent, the screen shows the reserve', async () => {
+    let n = 0n
+    const budget = data => {
+      if (u64Of(data, data.commands[0].SplitCoins.amounts[0]) === 1n) return G
+      n += 1n
+      return G - 1000n * n
+    }
+    const client = fakeClient({ balance: bal(3000000000, 3000000000, 0), coins: [coin(1, 3000000000)], node: { ab: 0n, budget } })
+    const confirm = jest.fn(async () => true)
+    await run(client, { confirm })
+    expect(client.executed).toHaveLength(1)
+    const data = await txDataOf(client.executed[0])
+    const sent = u64Of(data, data.commands[0].SplitCoins.amounts[0])
+    expect(data.gasData.budget).toBe(String(G - 3000n))
+    expect(sent).toBe(3000000000n - (G - 2000n))
+    const shown = confirm.mock.calls[0][0]
+    expect(shown).toContain(`= ${sent} MIST (Coin objects minus 0.002986 SUI reserved for gas, gas paid by the gas coin)`)
+    expect(shown).not.toContain('minus the gas budget')
+    expect(shown).toContain('Gas: budget 0.002985')
+    expect(shown).toContain('Reserved for gas: 0.002986 SUI held back, the gas budget is 0.002985 SUI; after the fee at least 0.000001 SUI stays at the source address.')
   })
 
   test('gas coin path: a budget that keeps growing is not signed', async () => {

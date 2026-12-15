@@ -977,11 +977,31 @@ const transfer = async config => {
   // The gas (and, for `max`, the amount) is only known once the node has
   // built the transaction: show it, and let the caller (the CLI, without -y)
   // ask for a last confirmation before anything is signed.
-  const confirmSend = async (value, how, gasData) => {
-    const amountLine = isMax
-      ? `Max: sending ${formatUnits(value, SUI_DECIMALS)} SUI = ${value} MIST (${how})`
-      : `Sending ${formatUnits(value, SUI_DECIMALS)} SUI`
-    await confirmOrPrint(config, { owner, lines: [amountLine, gasLine(gasData)] })
+  // `reserved` (max only) is what was held back for gas when the amount was
+  // worked out; it can differ from the budget of the transaction that is
+  // signed, in which case the screen says so: every number shown is one of the
+  // signed transaction (amount, budget) or follows from it (what stays).
+  const confirmSend = async (value, source, gasData, reserved = null, paidBy = '') => {
+    const budget = BigInt(gasData.budget)
+    const lines = []
+    if (isMax) {
+      const exact = reserved === null || reserved === budget
+      const how = exact
+        ? `${source} minus the gas budget${paidBy}`
+        : `${source} minus ${formatUnits(reserved, SUI_DECIMALS)} SUI reserved for gas${paidBy}`
+      lines.push(`Max: sending ${formatUnits(value, SUI_DECIMALS)} SUI = ${value} MIST (${how})`)
+      lines.push(gasLine(gasData))
+      if (!exact) {
+        lines.push(
+          `Reserved for gas: ${formatUnits(reserved, SUI_DECIMALS)} SUI held back, ` +
+            `the gas budget is ${formatUnits(budget, SUI_DECIMALS)} SUI; after the fee at least ` +
+            `${formatUnits(reserved - budget, SUI_DECIMALS)} SUI stays at the source address.`
+        )
+      }
+    } else {
+      lines.push(`Sending ${formatUnits(value, SUI_DECIMALS)} SUI`, gasLine(gasData))
+    }
+    await confirmOrPrint(config, { owner, lines })
   }
   const report = digest =>
     logReceipt('SUI', `https://suiscan.xyz/${network}/tx/${digest}`)
@@ -1010,42 +1030,54 @@ const transfer = async config => {
     }
     let bytes
     let gasData
+    let reserved = null
     if (!isMax) {
       ({ bytes, gasData } = await buildWith(bigIntAmount))
     } else {
-      // The budget does not depend on the amount: learn it from a 1 MIST
-      // build, send spendable - budget, and start over if the real build asks
-      // for more. `spendable` counts the Coin objects only: the gas coin always
-      // holds every Coin object, while how much of an address balance it holds
-      // was never verified, so that part is left alone.
+      // The budget does not depend on the amount, but it can depend on the
+      // shape of the transaction: learn it from a 1 MIST build, reserve it,
+      // build the real transfer and, when the node's budget differs (larger
+      // or smaller), reserve that instead and build again. It is settled when
+      // the reserve equals the budget of the transaction that is signed.
+      // `spendable` counts the Coin objects only: the gas coin always holds
+      // every Coin object, while how much of an address balance it holds was
+      // never verified, so that part is left alone.
       const spendable = funds.coinBalance
-      let { budget } = await buildWith(1n)
-      for (let attempt = 1; attempt <= MAX_GAS_ATTEMPTS && !bytes; attempt += 1) {
-        bigIntAmount = spendable > budget ? spendable - budget : 0n
+      let { budget: reserve } = await buildWith(1n)
+      let last = null
+      for (let attempt = 1; attempt <= MAX_GAS_ATTEMPTS; attempt += 1) {
+        bigIntAmount = spendable > reserve ? spendable - reserve : 0n
         if (bigIntAmount <= 0n) {
           throw new Error(
             `Nothing to send: the Coin balance ${formatUnits(spendable, SUI_DECIMALS)} SUI ` +
-              `does not exceed the gas budget ${formatUnits(budget, SUI_DECIMALS)} SUI.`
+              `does not exceed the gas budget ${formatUnits(reserve, SUI_DECIMALS)} SUI.`
           )
         }
         // eslint-disable-next-line no-await-in-loop
         const built = await buildWith(bigIntAmount)
-        if (built.budget <= budget) {
-          ({ bytes, gasData } = built)
-        } else {
-          budget = built.budget
-        }
+        last = { ...built, amount: bigIntAmount, reserve }
+        if (built.budget === reserve) break
+        reserve = built.budget
       }
-      if (!bytes) {
+      if (last.budget > last.reserve) {
         throw new Error(
           `The gas budget kept changing after ${MAX_GAS_ATTEMPTS} attempts; nothing was sent.`
         )
       }
+      // Either settled, or the last build asks for less than was reserved
+      // (safe: the amount plus budget fits the balance); that transaction is
+      // the one signed, and the screen shows the reserve as it is.
+      bytes = last.bytes
+      gasData = last.gasData
+      bigIntAmount = last.amount
+      reserved = last.reserve
     }
     await confirmSend(
       bigIntAmount,
-      'Coin objects minus the gas budget, gas paid by the gas coin',
-      gasData
+      'Coin objects',
+      gasData,
+      reserved,
+      ', gas paid by the gas coin'
     )
     let digest
     try {
@@ -1090,7 +1122,43 @@ const transfer = async config => {
   // holds in any case.
   const maxPrice = probed.price * 2n < priceCap ? probed.price * 2n : priceCap
 
+  // Signs and sends one verified transaction. `reserved` (max) is what the
+  // amount held back for gas; the screen shows it next to the real budget.
+  const send = async ({ plan, amount: value, bytes, data, reserved }) => {
+    await confirmSend(
+      value,
+      'address balance + Coin objects',
+      data.gasData,
+      isMax ? reserved : null
+    )
+    console.log(
+      `Sending ${formatUnits(value, SUI_DECIMALS)} SUI (${plan.kind}): ` +
+        `${formatUnits(plan.withdraw, SUI_DECIMALS)} from the address balance${
+        plan.coins.length
+          ? ` + ${plan.coins.length} Coin object(s), ` +
+            `${formatUnits(plan.remainder, SUI_DECIMALS)} SUI stays in the Coin`
+          : ', no Coin object touched'
+        }; gas paid from the address balance`
+    )
+    let digest
+    try {
+      // Sign exactly the bytes the node resolved and checked.
+      digest = await executeAndVerify(client, bytes, signer)
+    } catch (err) {
+      throw withGasHint(err, funds)
+    }
+    return report(digest)
+  }
+
+  // For `max` the budget reserved for the amount and the budget of the real
+  // transaction must be the same: when they differ (larger or smaller, the
+  // shape with Coin objects can be cheaper than the probe) the amount is
+  // worked out again for the real budget. If the attempts run out on the safe
+  // side (the last build asks for less than was reserved) that last build is
+  // signed and the screen shows the reserve.
+  let safeLast = null
   for (let attempt = 1; attempt <= MAX_GAS_ATTEMPTS; attempt += 1) {
+    safeLast = null
     if (gasBudget >= funds.addressBalance) {
       console.log(
         'The address balance cannot pay the gas budget; paying gas with the gas coin.'
@@ -1150,40 +1218,28 @@ const transfer = async config => {
           maxPrice,
           network,
         })
-        // eslint-disable-next-line no-await-in-loop
-        await confirmSend(
-          bigIntAmount,
-          'address balance + Coin objects minus the gas budget',
-          data.gasData
-        )
-        console.log(
-          `Sending ${formatUnits(bigIntAmount, SUI_DECIMALS)} SUI (${plan.kind}): ` +
-            `${formatUnits(plan.withdraw, SUI_DECIMALS)} from the address balance${
-            plan.coins.length
-              ? ` + ${plan.coins.length} Coin object(s), ` +
-                `${formatUnits(plan.remainder, SUI_DECIMALS)} SUI stays in the Coin`
-              : ', no Coin object touched'
-            }; gas paid from the address balance`
-        )
-        let digest
-        try {
-          // Sign exactly the bytes the node resolved and checked.
-          // eslint-disable-next-line no-await-in-loop
-          digest = await executeAndVerify(client, bytes, signer)
-        } catch (err) {
-          throw withGasHint(err, funds)
+        const realBudget = BigInt(data.gasData.budget)
+        const done = { plan, amount: bigIntAmount, bytes, data, reserved: gasBudget }
+        if (!isMax || realBudget === gasBudget) {
+          return send(done)
         }
-        return report(digest)
+        // max, budget below the reserve (verify refused anything above it):
+        // reserve the real one and build again.
+        safeLast = done
+        retryBudget = realBudget
       }
     }
-    if (retryBudget > MAX_SUI_GAS_BUDGET) {
-      throw new Error(
-        `The node asks for an implausible gas budget (${retryBudget} MIST); ` +
-          'nothing was sent. Check the RPC node.'
-      )
+    if (!safeLast) {
+      if (retryBudget > MAX_SUI_GAS_BUDGET) {
+        throw new Error(
+          `The node asks for an implausible gas budget (${retryBudget} MIST); ` +
+            'nothing was sent. Check the RPC node.'
+        )
+      }
     }
     gasBudget = retryBudget
   }
+  if (safeLast) return send(safeLast)
   throw new Error(
     'Could not build a SUI transfer whose gas the address balance pays ' +
       `after ${MAX_GAS_ATTEMPTS} attempts; nothing was sent.`
