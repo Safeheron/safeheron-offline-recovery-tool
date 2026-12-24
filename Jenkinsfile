@@ -15,7 +15,7 @@ def ciSh(String script) {
 }
 
 pipeline {
-  agent { label 'macos' }
+  agent { label 'app' }
 
   options {
     buildDiscarder(logRotator(numToKeepStr: '10', artifactNumToKeepStr: '10'))
